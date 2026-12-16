@@ -11,15 +11,16 @@ signal settings_saved(settings: AISettings)
 
 const HISTORY_DIR := "user://godot_ai_history"
 const NEW_CHAT_TITLE := "New chat"
-const PROVIDER_LABELS := ["Anthropic", "OpenAI", "OpenRouter", "Local"]  # same order as ProviderManager.PROVIDER_KEYS
+const PROVIDER_LABELS := ["Claude Code", "Anthropic API", "OpenAI", "OpenRouter", "Local"]  # same order as ProviderManager.PROVIDER_KEYS
+const MODE_KEYS: Array[String] = ["default", "acceptEdits", "plan"]
+const MODE_LABELS: Array[String] = ["Ask before edits", "Edit automatically", "Plan mode"]
+const MODE_SHORT_LABELS: Array[String] = ["Ask", "Auto", "Plan"]
+const MODE_ICONS: Array[String] = ["Edit", "Play", "FileList"]
 const _MENU_PROVIDER_BASE := 1000  # popup ids >= this select a provider; lower ids are model indices
 
 var _provider_manager: ProviderManager = null
 var _settings: AISettings = null
 var _settings_dialog: AISettingsDialog = null
-var _start_proxy_callable: Callable
-var _stop_proxy_callable: Callable
-var _is_proxy_running_callable: Callable
 
 # Chat state
 var _messages: Array = []  # Array of {role, content}
@@ -30,6 +31,15 @@ var _accept_gen: int = -1  # generation id currently allowed to update the UI
 var _suppress_transport_errors := false  # set on Cancel/Clear; cleared on next send
 var _hints_sent: bool = false  # GDScript hints included only on first message per conversation
 var _welcome_label: Label = null
+
+# Agent state (Claude Code): tool rows by tool id, the turn's todo card,
+# open permission cards by request id.
+var _tool_rows: Dictionary = {}          # tool_id -> ToolCallRow
+var _tool_records: Dictionary = {}       # tool_id -> history entry (Dictionary, shared with _messages)
+var _todo_card: TodoCard = null
+var _todo_record: Dictionary = {}
+var _permission_cards: Dictionary = {}   # request_id -> PermissionCard
+var _turn_had_output := false
 
 # Thinking indicator
 var _thinking_timer: Timer = null
@@ -51,6 +61,8 @@ var _context_chip: Button
 var _input_box: PanelContainer
 var _list_margin: MarginContainer
 var _ctrl_row: HBoxContainer
+var _mode_menu: MenuButton
+var _mode_idx := 0
 
 ## Inject dependencies after construction. Separate from _ready() because
 ## _ready() fires before the caller has connected providers and settings.
@@ -63,6 +75,14 @@ func setup(provider_manager: ProviderManager, settings: AISettings) -> void:
 	_provider_manager.response_error.connect(_on_error)
 	_provider_manager.models_updated.connect(_on_provider_models_updated)
 	_provider_manager.models_fetch_failed.connect(_on_models_fetch_failed)
+	_provider_manager.tool_started.connect(_on_tool_started)
+	_provider_manager.tool_finished.connect(_on_tool_finished)
+	_provider_manager.permission_requested.connect(_on_permission_requested)
+	_provider_manager.permission_cancelled.connect(_on_permission_cancelled)
+	_provider_manager.permission_mode_changed.connect(_on_permission_mode_changed)
+	var cc := _provider_manager.get_provider("claude_code")
+	if cc and cc.has_signal("session_changed"):
+		cc.session_changed.connect(_on_claude_session_changed)
 
 	# Auto-fetch local models — local is always "configured" (just needs an endpoint URL).
 	var local_provider := _provider_manager.get_provider("local")
@@ -70,12 +90,6 @@ func setup(provider_manager: ProviderManager, settings: AISettings) -> void:
 		local_provider.fetch_models()
 
 	_refresh_provider_ui()
-
-## Pass proxy control callables from plugin.gd to be forwarded to the settings dialog.
-func set_proxy_controls(start_fn: Callable, stop_fn: Callable, is_running_fn: Callable) -> void:
-	_start_proxy_callable = start_fn
-	_stop_proxy_callable = stop_fn
-	_is_proxy_running_callable = is_running_fn
 
 func _ready() -> void:
 	_build_ui()
@@ -163,6 +177,7 @@ func _build_ui() -> void:
 	_message_list.add_theme_constant_override("separation", 16)
 	list_margin.add_child(_message_list)
 	_scroll_container.resized.connect(_sync_message_list_width)
+	resized.connect(_sync_message_list_width)
 	# Defer once so the first layout has a real width before bubbles measure.
 	call_deferred("_sync_message_list_width")
 
@@ -233,6 +248,27 @@ func _build_ui() -> void:
 	_context_chip.visible = false
 	ctrl_row.add_child(_context_chip)
 
+	# Permission mode (Claude Code only): ask before edits / edit automatically / plan.
+	_mode_menu = MenuButton.new()
+	_mode_menu.flat = false
+	_mode_menu.focus_mode = Control.FOCUS_NONE
+	_mode_menu.clip_text = true
+	_mode_menu.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_mode_menu.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_mode_menu.tooltip_text = "How Claude handles file edits"
+	for state in ["normal", "hover", "pressed"]:
+		_mode_menu.add_theme_stylebox_override(state,
+			AIStyle.rounded(AIStyle.base() if state != "hover" else AIStyle.surface(), 6, 8, 2, AIStyle.border(), 1))
+	_mode_menu.add_theme_color_override("font_color", AIStyle.muted())
+	_mode_menu.add_theme_color_override("font_hover_color", AIStyle.text())
+	_mode_menu.add_theme_color_override("icon_normal_color", AIStyle.muted())
+	var mode_popup := _mode_menu.get_popup()
+	for i in MODE_KEYS.size():
+		mode_popup.add_radio_check_item(MODE_LABELS[i], i)
+	mode_popup.id_pressed.connect(_on_mode_menu_id_pressed)
+	_mode_menu.visible = false
+	ctrl_row.add_child(_mode_menu)
+
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	spacer.custom_minimum_size.x = 0
@@ -295,8 +331,17 @@ func _layout_ctrl_row() -> void:
 	if not _ctrl_row or not _send_button:
 		return
 	var sep := _ctrl_row.get_theme_constant("separation")
-	var avail := _ctrl_row.size.x - _send_button.get_combined_minimum_size().x - sep * 3
+	var avail := _ctrl_row.size.x - _send_button.get_combined_minimum_size().x - sep * 4
 	avail = maxf(avail, 0.0)
+	if _mode_menu and _mode_menu.visible:
+		# Long labels when they fit beside the model chip, short ones in narrow docks.
+		var model_nat := _natural_width(_model_menu)
+		_mode_menu.text = MODE_LABELS[_mode_idx]
+		if _natural_width(_mode_menu) + model_nat > avail:
+			_mode_menu.text = MODE_SHORT_LABELS[_mode_idx]
+		var mode_w := minf(_natural_width(_mode_menu), avail - minf(model_nat, avail * 0.5))
+		_mode_menu.custom_minimum_size.x = maxf(mode_w, 0.0)
+		avail = maxf(avail - mode_w, 0.0)
 	var model_w := minf(_natural_width(_model_menu), avail * (0.5 if _context_chip.visible else 1.0))
 	_model_menu.custom_minimum_size.x = model_w
 	if _context_chip.visible:
@@ -313,7 +358,7 @@ func _natural_width(b: Button) -> float:
 	var sb := b.get_theme_stylebox("normal")
 	if sb:
 		w += sb.get_margin(SIDE_LEFT) + sb.get_margin(SIDE_RIGHT)
-	return ceilf(w) + 2.0
+	return ceilf(w) + 6.0
 
 func _input_box_style(focused: bool) -> StyleBoxFlat:
 	var border := AIStyle.border_strong() if not focused else AIStyle.ACCENT.darkened(0.15)
@@ -346,6 +391,8 @@ func _apply_chrome_font_sizes() -> void:
 		_context_chip.add_theme_font_size_override("font_size", small)
 	if _model_menu:
 		_model_menu.add_theme_font_size_override("font_size", small)
+	if _mode_menu:
+		_mode_menu.add_theme_font_size_override("font_size", small)
 	_layout_ctrl_row.call_deferred()
 	if _input_field:
 		_input_field.add_theme_font_size_override("font_size", fs)
@@ -421,7 +468,10 @@ func _on_editor_script_changed(script: Script) -> void:
 func _sync_message_list_width() -> void:
 	if _scroll_container == null or _message_list == null:
 		return
-	var w := _scroll_container.size.x
+	# Measure the panel, not the scroll container: the list's own minimum width
+	# props the scroll container open, so measuring it could never shrink again
+	# when the dock is narrowed.
+	var w := size.x
 	var vbar := _scroll_container.get_v_scroll_bar()
 	if vbar and vbar.visible:
 		w -= vbar.size.x
@@ -451,6 +501,16 @@ func _exit_tree() -> void:
 			_provider_manager.models_updated.disconnect(_on_provider_models_updated)
 		if _provider_manager.models_fetch_failed.is_connected(_on_models_fetch_failed):
 			_provider_manager.models_fetch_failed.disconnect(_on_models_fetch_failed)
+		for pair in [[_provider_manager.tool_started, _on_tool_started],
+				[_provider_manager.tool_finished, _on_tool_finished],
+				[_provider_manager.permission_requested, _on_permission_requested],
+				[_provider_manager.permission_cancelled, _on_permission_cancelled],
+				[_provider_manager.permission_mode_changed, _on_permission_mode_changed]]:
+			if (pair[0] as Signal).is_connected(pair[1]):
+				(pair[0] as Signal).disconnect(pair[1])
+		var cc := _provider_manager.get_provider("claude_code")
+		if cc and cc.has_signal("session_changed") and cc.session_changed.is_connected(_on_claude_session_changed):
+			cc.session_changed.disconnect(_on_claude_session_changed)
 	if _settings_dialog:
 		_settings_dialog.queue_free()
 		_settings_dialog = null
@@ -463,6 +523,7 @@ func _get_editor_font_size() -> int:
 # --- Thinking indicator ---
 
 func _start_thinking_indicator() -> void:
+	_stop_thinking_indicator()
 	_thinking_dot_count = 0
 	_thinking_started_ms = Time.get_ticks_msec()
 	_thinking_label = Label.new()
@@ -560,6 +621,9 @@ func _send_message(user_text: String) -> void:
 	# Add to conversation history
 	_messages.append({"role": "user", "content": user_text})
 	_update_title()
+	_turn_had_output = false
+	_todo_card = null
+	_todo_record = {}
 
 	# Show animated thinking indicator in message area
 	_start_thinking_indicator()
@@ -570,10 +634,36 @@ func _send_message(user_text: String) -> void:
 	_set_waiting(true)
 	_scroll_to_bottom()
 
-	# Build context and send — include GDScript hints only on the first message
-	var system_prompt := ContextBuilder.build_system_prompt(not _hints_sent)
+	# Build context and send — include GDScript hints only on the first message.
+	# Agent providers read files themselves, so they get a short pointer instead.
+	var system_prompt: String
+	if _is_agent_provider():
+		system_prompt = ContextBuilder.build_agent_context()
+	else:
+		system_prompt = ContextBuilder.build_system_prompt(not _hints_sent)
 
-	_provider_manager.send_message(_messages.duplicate(), system_prompt)
+	_provider_manager.send_message(_messages_for_provider(), system_prompt)
+
+## Chat history as plain {role, content} turns for chat providers: agent rows
+## (tool calls, todo lists) are dropped and consecutive assistant segments merged.
+func _messages_for_provider() -> Array:
+	var out: Array = []
+	for m in _messages:
+		var role: String = m.get("role", "")
+		if role != "user" and role != "assistant":
+			continue
+		var content: String = m.get("content", "")
+		if not out.is_empty() and out.back().role == role:
+			out.back().content += "\n\n" + content
+		else:
+			out.append({"role": role, "content": content})
+	return out
+
+func _is_agent_provider() -> bool:
+	if not _provider_manager:
+		return false
+	var p := _provider_manager.get_active_provider()
+	return p != null and p.supports_agent()
 
 ## Lazily create the assistant placeholder on the first token so that empty
 ## responses (e.g. immediate errors) leave no orphan bubble in the UI.
@@ -586,6 +676,7 @@ func _on_token(token: String) -> void:
 		_current_assistant_display = MessageDisplay.create_assistant_placeholder(_get_editor_font_size())
 		_current_assistant_display.insert_code_requested.connect(_on_insert_code)
 		_add_message_to_list(_current_assistant_display, MessageDisplay.Role.ASSISTANT)
+		_turn_had_output = true
 	_current_assistant_display.append_token(token)
 	_scroll_to_bottom()
 
@@ -596,10 +687,14 @@ func _on_completed(full_text: String) -> void:
 		return
 	_stop_thinking_indicator()
 	if _current_assistant_display:
-		_current_assistant_display.finish_streaming()
-	_messages.append({"role": "assistant", "content": full_text})
+		_finish_assistant_segment()
+	elif not _turn_had_output and not full_text.is_empty():
+		var display := MessageDisplay.create_assistant_message(full_text, _get_editor_font_size())
+		display.insert_code_requested.connect(_on_insert_code)
+		_add_message_to_list(display, MessageDisplay.Role.ASSISTANT)
+		_messages.append({"role": "assistant", "content": full_text})
+	_mark_running_rows_stopped()
 	_save_history()
-	_current_assistant_display = null
 	_hints_sent = true
 	_set_waiting(false)
 	_scroll_to_bottom()
@@ -610,10 +705,15 @@ func _on_error(error: String) -> void:
 	if _suppress_transport_errors or not _is_waiting or _accept_gen != _stream_gen:
 		return
 	_stop_thinking_indicator()
+	_close_permission_cards()
+	_mark_running_rows_stopped()
 	if _current_assistant_display:
 		# Keep whatever streamed so far, then show the error card under it.
-		_current_assistant_display.finish_streaming()
-		_current_assistant_display = null
+		if _turn_had_output and _is_agent_provider():
+			_finish_assistant_segment()
+		else:
+			_current_assistant_display.finish_streaming()
+			_current_assistant_display = null
 	var error_display := MessageDisplay.create_error_message(error, _get_editor_font_size())
 	_add_message_to_list(error_display, MessageDisplay.Role.ASSISTANT)
 	# Remove the pending user message from history AND the UI bubble, and put
@@ -623,7 +723,11 @@ func _on_error(error: String) -> void:
 		if _input_field and _input_field.text.strip_edges().is_empty():
 			_input_field.text = unsent
 			_on_input_text_changed()
-	_remove_last_user_bubble()
+		_remove_last_user_bubble()
+	elif _turn_had_output and _is_agent_provider():
+		_save_history()  # the agent got partway: keep its transcript
+	else:
+		_remove_last_user_bubble()
 	_update_title()
 	_set_waiting(false)
 	_scroll_to_bottom()
@@ -631,7 +735,18 @@ func _on_error(error: String) -> void:
 ## Stop the active stream and roll back any partial state: finishes the
 ## assistant bubble (if any) and removes the unanswered user message.
 func _on_cancel_pressed() -> void:
+	var agent_kept_output := _is_agent_provider() and _turn_had_output
 	_abort_active_stream()
+	_close_permission_cards()
+	if agent_kept_output:
+		# The agent may already have changed files: keep the transcript of this
+		# turn (and the user's message) instead of rolling it back.
+		if _current_assistant_display:
+			_finish_assistant_segment()
+		_mark_running_rows_stopped()
+		_save_history()
+		_scroll_to_bottom()
+		return
 	_drop_pending_send_ui()
 	# If a connect-phase failure already painted an error assistant before Cancel
 	# ran, drop that too (error assistants are never stored in _messages).
@@ -644,6 +759,11 @@ func _on_clear_pressed() -> void:
 	_current_assistant_display = null
 	_messages.clear()
 	_clear_message_widgets()
+	_reset_agent_state()
+	if _provider_manager:
+		var cc := _provider_manager.get_provider("claude_code")
+		if cc:
+			cc.reset_session()
 	_hints_sent = false
 	_set_status("")
 	_delete_history()
@@ -712,6 +832,7 @@ func _clear_message_widgets() -> void:
 		child.free()
 	_welcome_label = null
 	_thinking_label = null
+	_reset_agent_state()
 
 func _remove_last_user_bubble() -> void:
 	for i in range(_message_list.get_child_count() - 1, -1, -1):
@@ -728,7 +849,6 @@ func _on_settings_pressed() -> void:
 		add_child(_settings_dialog)
 		_settings_dialog.settings_saved.connect(_on_settings_saved)
 		_settings_dialog.setup_provider_manager(_provider_manager)
-		_settings_dialog.set_proxy_controls(_start_proxy_callable, _stop_proxy_callable, _is_proxy_running_callable)
 	_settings_dialog.open_with_settings(_settings)
 
 ## Apply new settings and propagate font size to all existing message widgets,
@@ -746,10 +866,15 @@ func _on_settings_saved(settings: AISettings) -> void:
 		for child in wrapper.get_children():
 			if child is MessageDisplay:
 				child.update_font_size(font_size)
+			elif child is ToolCallRow:
+				child.update_font_size(font_size)
 
 func _on_provider_changed(index: int) -> void:
 	if _provider_manager:
 		_provider_manager.set_active_provider(ProviderManager.PROVIDER_KEYS[index])
+	if _settings:
+		_settings.active_provider = ProviderManager.PROVIDER_KEYS[index]
+		_settings.save()
 	_refresh_model_dropdown()
 	# Trigger health check when switching to local provider
 	if _provider_manager and ProviderManager.PROVIDER_KEYS[index] == "local":
@@ -798,7 +923,12 @@ func _on_model_menu_id_pressed(id: int) -> void:
 	if not _provider_manager or id < 0 or id >= _menu_models.size():
 		return
 	var provider := _provider_manager.get_active_provider()
-	if provider:
+	if provider is ClaudeCodeProvider:
+		(provider as ClaudeCodeProvider).apply_model(_menu_models[id])
+		if _settings:
+			_settings.claude_code_model = _menu_models[id]
+			_settings.save()
+	elif provider:
 		provider.model = _menu_models[id]
 	_refresh_model_dropdown()
 
@@ -830,8 +960,12 @@ func _refresh_model_dropdown() -> void:
 	var provider_label: String = PROVIDER_LABELS[max(0, idx)]
 	var provider := _provider_manager.get_active_provider()
 	var model: String = provider.model if provider else ""
-	_model_menu.text = model if not model.is_empty() else provider_label
+	var shown_model := model
+	if active == "claude_code":
+		shown_model = "Claude" if model == "default" or model.is_empty() else "Claude " + model.capitalize()
+	_model_menu.text = shown_model if not shown_model.is_empty() else provider_label
 	_model_menu.tooltip_text = "%s · %s" % [provider_label, model if not model.is_empty() else "no model"]
+	_refresh_mode_menu()
 	_layout_ctrl_row.call_deferred()
 
 func _on_provider_models_updated(provider_key: String) -> void:
@@ -891,6 +1025,7 @@ func _load_history() -> void:
 		return
 	_messages = parsed
 	_restore_messages_ui()
+	_restore_claude_session()
 	_update_title()
 	_scroll_to_bottom()
 
@@ -906,7 +1041,7 @@ func _restore_messages_ui() -> void:
 	var font_size := _get_editor_font_size()
 	for entry in _messages:
 		var role: String = entry.get("role", "")
-		var content: String = entry.get("content", "")
+		var content: String = str(entry.get("content", ""))
 		if role == "user":
 			var display := MessageDisplay.create_user_message(content, font_size)
 			_add_message_to_list(display, MessageDisplay.Role.USER)
@@ -914,6 +1049,10 @@ func _restore_messages_ui() -> void:
 			var display := MessageDisplay.create_assistant_message(content, font_size)
 			display.insert_code_requested.connect(_on_insert_code)
 			_add_message_to_list(display, MessageDisplay.Role.ASSISTANT)
+		elif role == "tool":
+			_add_agent_widget(ToolCallRow.from_record(entry, font_size))
+		elif role == "todos":
+			_add_agent_widget(TodoCard.create(entry.get("todos", []), font_size))
 	_hints_sent = true
 
 func _delete_history() -> void:
@@ -941,3 +1080,214 @@ func _scroll_to_bottom() -> void:
 	await get_tree().process_frame
 	if _scroll_container:
 		_scroll_container.scroll_vertical = _scroll_container.get_v_scroll_bar().max_value
+
+# --- Agent transcript (Claude Code) ---
+
+## Close the streaming text bubble so a tool row can follow it; store its
+## text as its own assistant entry in history.
+func _finish_assistant_segment() -> void:
+	if _current_assistant_display == null:
+		return
+	_current_assistant_display.finish_streaming()
+	var text := _current_assistant_display.get_text()
+	if not text.strip_edges().is_empty():
+		_messages.append({"role": "assistant", "content": text})
+	_current_assistant_display = null
+
+func _accepting_agent_events() -> bool:
+	return _is_waiting and _accept_gen == _stream_gen
+
+func _on_tool_started(tool_id: String, tool_name: String, input: Dictionary) -> void:
+	if not _accepting_agent_events():
+		return
+	_stop_thinking_indicator()
+	_finish_assistant_segment()
+	_turn_had_output = true
+	if tool_name == "TodoWrite":
+		_update_todos(input.get("todos", []))
+		_start_thinking_indicator()
+		return
+	var row := ToolCallRow.start(tool_id, tool_name, input, _get_editor_font_size())
+	_add_agent_widget(row)
+	_tool_rows[tool_id] = row
+	var rec := row.to_record()
+	_tool_records[tool_id] = rec
+	_messages.append(rec)
+	_start_thinking_indicator()
+
+func _on_tool_finished(tool_id: String, result: Dictionary) -> void:
+	if not _tool_rows.has(tool_id):
+		return
+	var row: ToolCallRow = _tool_rows[tool_id]
+	if is_instance_valid(row):
+		row.finish(result)
+		_sync_tool_record(tool_id, row)
+	_scroll_to_bottom()
+
+func _sync_tool_record(tool_id: String, row: ToolCallRow) -> void:
+	if not _tool_records.has(tool_id):
+		return
+	var rec: Dictionary = _tool_records[tool_id]
+	var fresh := row.to_record()
+	rec.clear()
+	rec.merge(fresh)
+
+func _update_todos(todos) -> void:
+	if not todos is Array:
+		return
+	if _todo_card and is_instance_valid(_todo_card):
+		_todo_card.set_todos(todos)
+		_todo_record["todos"] = (todos as Array).duplicate(true)
+		return
+	_todo_card = TodoCard.create(todos, _get_editor_font_size())
+	_add_agent_widget(_todo_card)
+	_todo_record = {"role": "todos", "todos": (todos as Array).duplicate(true)}
+	_messages.append(_todo_record)
+
+func _on_permission_requested(request: Dictionary) -> void:
+	if not _accepting_agent_events():
+		return
+	_stop_thinking_indicator()
+	_finish_assistant_segment()
+	_turn_had_output = true
+	var card := PermissionCard.create(request, _get_editor_font_size())
+	card.decided.connect(_on_permission_decided)
+	_permission_cards[card.request_id] = card
+	var row: ToolCallRow = _tool_rows.get(str(request.get("tool_use_id", "")))
+	if row and is_instance_valid(row):
+		row.prompt_slot().add_child(card)
+	else:
+		_add_agent_widget(card)
+	_set_status("Claude is waiting for your answer")
+	_scroll_to_bottom()
+
+func _on_permission_decided(request_id: String, decision: String) -> void:
+	_remove_permission_card(request_id)
+	if _provider_manager:
+		var p := _provider_manager.get_active_provider()
+		if p:
+			p.respond_permission(request_id, decision)
+	if _permission_cards.is_empty():
+		_set_status("")
+		if _is_waiting:
+			_start_thinking_indicator()
+
+func _on_permission_cancelled(request_id: String) -> void:
+	_remove_permission_card(request_id)
+	if _permission_cards.is_empty():
+		_set_status("")
+
+func _remove_permission_card(request_id: String) -> void:
+	var card: PermissionCard = _permission_cards.get(request_id)
+	_permission_cards.erase(request_id)
+	if card == null or not is_instance_valid(card):
+		return
+	var parent := card.get_parent()
+	if parent == null:
+		return
+	# A card added straight to the list sits in its own wrapper.
+	if parent.get_parent() == _message_list:
+		_message_list.remove_child(parent)
+		parent.queue_free()
+	else:
+		parent.remove_child(card)
+		card.queue_free()
+
+func _close_permission_cards() -> void:
+	for rid in _permission_cards.keys():
+		_remove_permission_card(rid)
+	_permission_cards.clear()
+
+func _mark_running_rows_stopped() -> void:
+	for tool_id in _tool_rows:
+		var row: ToolCallRow = _tool_rows[tool_id]
+		if is_instance_valid(row) and row.is_running():
+			row.finish({"is_error": true, "text": "Stopped"})
+			_sync_tool_record(tool_id, row)
+	_tool_rows.clear()
+	_tool_records.clear()
+
+func _reset_agent_state() -> void:
+	_tool_rows.clear()
+	_tool_records.clear()
+	_permission_cards.clear()
+	_todo_card = null
+	_todo_record = {}
+
+func _add_agent_widget(widget: Control) -> void:
+	if _welcome_label:
+		_welcome_label.queue_free()
+		_welcome_label = null
+	var wrapper := HBoxContainer.new()
+	wrapper.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_message_list.add_child(wrapper)
+	widget.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	wrapper.add_child(widget)
+	_scroll_to_bottom()
+
+# --- Permission mode chip ---
+
+func _refresh_mode_menu() -> void:
+	if not _mode_menu:
+		return
+	var agent := _is_agent_provider()
+	_mode_menu.visible = agent
+	if not agent:
+		return
+	var mode := "default"
+	var p := _provider_manager.get_active_provider()
+	if p is ClaudeCodeProvider:
+		mode = (p as ClaudeCodeProvider).permission_mode
+	var idx := maxi(0, MODE_KEYS.find(mode))
+	_mode_idx = idx
+	_mode_menu.text = MODE_LABELS[idx]
+	var icon := AIStyle.icon(MODE_ICONS[idx])
+	_mode_menu.icon = icon
+	var popup := _mode_menu.get_popup()
+	for i in MODE_KEYS.size():
+		popup.set_item_checked(popup.get_item_index(i), i == idx)
+
+func _on_mode_menu_id_pressed(id: int) -> void:
+	if id < 0 or id >= MODE_KEYS.size() or not _provider_manager:
+		return
+	var p := _provider_manager.get_active_provider()
+	if p:
+		p.set_permission_mode(MODE_KEYS[id])
+	if _settings:
+		_settings.claude_code_permission_mode = MODE_KEYS[id]
+		_settings.save()
+	_refresh_mode_menu()
+	_layout_ctrl_row.call_deferred()
+
+func _on_permission_mode_changed(mode: String) -> void:
+	if _settings and mode in MODE_KEYS:
+		_settings.claude_code_permission_mode = mode
+		_settings.save()
+	_refresh_mode_menu()
+	_layout_ctrl_row.call_deferred()
+
+# --- Claude Code session (resumed across editor restarts) ---
+
+func _get_session_path() -> String:
+	return _get_history_path().get_basename() + ".claude_session"
+
+func _on_claude_session_changed(session_id: String) -> void:
+	var path := _get_session_path()
+	if session_id.is_empty():
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(path)
+		return
+	DirAccess.make_dir_recursive_absolute(HISTORY_DIR)
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f:
+		f.store_string(session_id)
+
+func _restore_claude_session() -> void:
+	if not _provider_manager or _messages.is_empty():
+		return
+	var path := _get_session_path()
+	if not FileAccess.file_exists(path):
+		return
+	var cc := _provider_manager.get_provider("claude_code")
+	if cc is ClaudeCodeProvider:
+		(cc as ClaudeCodeProvider).restore_session(FileAccess.get_file_as_string(path).strip_edges())

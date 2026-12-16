@@ -29,7 +29,9 @@ static func describe(raw: String) -> Dictionary:
 	var low := detail.to_lower()
 	var title := "Request failed"
 	var hint := ""
-	if low.contains("auth login") or low.contains("failed to authenticate") or low.contains("sign-in expired"):
+	if low.contains("claude code cli not found"):
+		title = "Claude Code CLI not found"
+	elif low.contains("auth login") or low.contains("failed to authenticate") or low.contains("sign-in expired"):
 		title = "Claude sign-in expired"
 		hint = "Run `claude auth login` in a terminal, then send your message again."
 		if low.contains("claude auth login"):
@@ -50,7 +52,7 @@ static func describe(raw: String) -> Dictionary:
 		hint = "The provider is busy. Try again shortly."
 	elif low.begins_with("failed to connect") or low.contains("connection closed") or low.contains("timed out") or low.contains("unreachable"):
 		title = "Can't reach the server"
-		hint = "Check your connection, or that the local server or Claude Proxy is running."
+		hint = "Check your connection, or that the local server is running."
 	elif code >= 500:
 		title = "Server error (%d)" % code
 	elif code >= 400:
@@ -63,7 +65,7 @@ static func describe(raw: String) -> Dictionary:
 ## Dig the human-readable message out of a JSON error body. Handles OpenAI
 ## ({"error": {"message"}}), Anthropic ({"type": "error", "error": {...}}),
 ## plain {"message"}/{"detail"}, and a JSON object nested as a string
-## (older Claude Proxy builds forwarded the CLI's whole result object).
+## (older GodotAI builds forwarded the Claude CLI's whole result object).
 static func _extract_message(text: String, depth: int = 0) -> String:
 	if depth > 3:
 		return text

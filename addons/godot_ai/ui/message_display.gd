@@ -84,6 +84,10 @@ func append_token(token: String) -> void:
 	if _streaming_label:
 		_streaming_label.text = MarkdownParser.to_bbcode(_streaming_text)
 
+## The message's markdown text (also while it is still streaming).
+func get_text() -> String:
+	return _streaming_text if _is_streaming else _full_text
+
 ## End streaming: discard the raw BBCode label and re-render the full text
 ## through MarkdownParser.parse() which extracts code blocks into CodeBlock widgets.
 func finish_streaming() -> void:

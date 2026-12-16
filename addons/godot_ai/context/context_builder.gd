@@ -26,6 +26,32 @@ static func build_system_prompt(include_hints: bool = true) -> String:
 
 	return "\n\n".join(parts)
 
+## Short editor context for agent providers (Claude Code), which read files
+## with their own tools: which script and scene are open and where the cursor is.
+static func build_agent_context() -> String:
+	if not Engine.is_editor_hint():
+		return ""
+	var lines := PackedStringArray()
+	var script_editor := EditorInterface.get_script_editor()
+	var current_script: Script = script_editor.get_current_script() if script_editor else null
+	if current_script and not current_script.resource_path.is_empty():
+		var line := "Open script: %s (%s)" % [current_script.resource_path, ProjectSettings.globalize_path(current_script.resource_path)]
+		var base_editor := script_editor.get_current_editor()
+		var code_edit := _find_code_edit(base_editor) if base_editor else null
+		if code_edit:
+			line += ", cursor at line %d" % (code_edit.get_caret_line() + 1)
+			if code_edit.has_selection():
+				line += ", lines %d-%d selected" % [code_edit.get_selection_from_line() + 1, code_edit.get_selection_to_line() + 1]
+		lines.append(line)
+		var unsaved: PackedStringArray = PackedStringArray(script_editor.call("get_unsaved_files")) if script_editor.has_method("get_unsaved_files") else PackedStringArray()
+		if not unsaved.is_empty():
+			lines.append("Unsaved in the editor (the file on disk is older): " + ", ".join(unsaved))
+	var edited_scene := EditorInterface.get_edited_scene_root()
+	if edited_scene:
+		lines.append("Open scene: %s" % edited_scene.scene_file_path)
+		lines.append("Scene tree (first 3 levels):\n" + _describe_node(edited_scene, 0, 3).strip_edges(false, true))
+	return "\n".join(lines)
+
 ## Collect the active script's full source, cursor position, and file path
 ## so the LLM has the exact editing context the user is looking at.
 static func _get_current_script_context() -> String:

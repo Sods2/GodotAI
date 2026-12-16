@@ -3,7 +3,7 @@ class_name AISettingsDialog
 extends AcceptDialog
 
 ## Settings UI for GodotAI plugin.
-## Provider tabs: Anthropic, OpenAI, OpenRouter, Local.
+## Provider tabs: Claude Code, Anthropic, OpenAI, OpenRouter, Local.
 ## Shows API key fields, model dropdowns, temperature sliders.
 
 signal settings_saved(settings: AISettings)
@@ -63,13 +63,15 @@ var _local_temp_label: Label
 var _local_tokens_spin: SpinBox
 var _local_status_label: Label
 var _local_preset_option: OptionButton
-var _proxy_control_row: HBoxContainer
-var _proxy_toggle_btn: Button
-var _proxy_status_label: Label
 
-var _start_proxy_callable: Callable
-var _stop_proxy_callable: Callable
-var _is_proxy_running_callable: Callable
+# Claude Code tab
+var _claude_path_field: LineEdit
+var _claude_found_label: Label
+var _claude_model_option: OptionButton
+var _claude_mode_option: OptionButton
+var _claude_status_label: Label
+const CLAUDE_MODES: Array[String] = ["default", "acceptEdits", "plan"]
+const CLAUDE_MODE_LABELS: Array[String] = ["Ask before edits", "Edit automatically", "Plan mode (read-only)"]
 
 # Use 127.0.0.1 (not "localhost"): on Windows "localhost" often resolves to IPv6
 # ::1, but these servers bind IPv4 127.0.0.1, so Godot's HTTPClient hangs on connect.
@@ -77,11 +79,10 @@ const LOCAL_PRESETS := {
 	"ollama": "http://127.0.0.1:11434/v1",
 	"lm_studio": "http://127.0.0.1:1234/v1",
 	"llamacpp": "http://127.0.0.1:8080/v1",
-	"claude_proxy": "http://127.0.0.1:8082/v1",
 	"custom": "",
 }
-const LOCAL_PRESET_LABELS: Array[String] = ["Ollama", "LM Studio", "llama.cpp", "Claude Proxy", "Custom"]
-const LOCAL_PRESET_KEYS: Array[String] = ["ollama", "lm_studio", "llamacpp", "claude_proxy", "custom"]
+const LOCAL_PRESET_LABELS: Array[String] = ["Ollama", "LM Studio", "llama.cpp", "Custom"]
+const LOCAL_PRESET_KEYS: Array[String] = ["ollama", "lm_studio", "llamacpp", "custom"]
 
 func _ready() -> void:
 	title = "GodotAI Settings"
@@ -96,12 +97,6 @@ func _ready() -> void:
 func setup_provider_manager(pm: ProviderManager) -> void:
 	_provider_manager = pm
 	_provider_manager.models_fetch_failed.connect(_on_models_fetch_failed)
-
-## Pass callables from plugin.gd to allow starting/stopping the built-in Claude proxy.
-func set_proxy_controls(start_fn: Callable, stop_fn: Callable, is_running_fn: Callable) -> void:
-	_start_proxy_callable = start_fn
-	_stop_proxy_callable = stop_fn
-	_is_proxy_running_callable = is_running_fn
 
 ## Populate the dialog from the given settings and show it.
 ## Also triggers model re-fetch if a provider has an API key but no cached models.
@@ -126,10 +121,11 @@ func _build_ui() -> void:
 	provider_lbl.custom_minimum_size.x = 140
 	provider_row.add_child(provider_lbl)
 	_provider_option = OptionButton.new()
-	_provider_option.add_item("Anthropic (Claude)", 0)
-	_provider_option.add_item("OpenAI (ChatGPT)", 1)
-	_provider_option.add_item("OpenRouter", 2)
-	_provider_option.add_item("Local (Ollama / LM Studio)", 3)
+	_provider_option.add_item("Claude Code (Claude subscription)", 0)
+	_provider_option.add_item("Anthropic API (API key)", 1)
+	_provider_option.add_item("OpenAI (ChatGPT)", 2)
+	_provider_option.add_item("OpenRouter", 3)
+	_provider_option.add_item("Local (Ollama / LM Studio)", 4)
 	_provider_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_provider_option.item_selected.connect(_on_provider_option_selected)
 	provider_row.add_child(_provider_option)
@@ -143,6 +139,7 @@ func _build_ui() -> void:
 	vbox.add_child(_tabs)
 
 	_tabs.add_child(_build_general_tab())
+	_tabs.add_child(_build_claude_code_tab())
 	_tabs.add_child(_build_anthropic_tab())
 	_tabs.add_child(_build_openai_tab())
 	_tabs.add_child(_build_openrouter_tab())
@@ -186,6 +183,111 @@ func _add_shortcut_row(parent: VBoxContainer, label_text: String, default_shortc
 	reset_btn.pressed.connect(func(): shortcut_btn.text = default_shortcut)
 	row.add_child(reset_btn)
 	return shortcut_btn
+
+func _build_claude_code_tab() -> Control:
+	var container := VBoxContainer.new()
+	container.name = "Claude Code"
+	container.add_theme_constant_override("separation", 8)
+
+	var intro := Label.new()
+	intro.text = "Uses your Claude subscription through the official Claude Code CLI. Claude can read and edit project files and asks before it changes anything (unless you switch to Edit automatically)."
+	intro.autowrap_mode = TextServer.AUTOWRAP_WORD
+	intro.add_theme_color_override("font_color", Color(0.7, 0.7, 0.7))
+	container.add_child(intro)
+
+	# CLI path (optional override) + where it was found
+	var path_row := HBoxContainer.new()
+	container.add_child(path_row)
+	var path_lbl := Label.new()
+	path_lbl.text = "CLI path:"
+	path_lbl.custom_minimum_size.x = 140
+	path_row.add_child(path_lbl)
+	_claude_path_field = LineEdit.new()
+	_claude_path_field.placeholder_text = "Leave empty to find claude automatically"
+	_claude_path_field.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_claude_path_field.text_changed.connect(func(_t): _refresh_claude_found())
+	path_row.add_child(_claude_path_field)
+
+	_claude_found_label = Label.new()
+	_claude_found_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_claude_found_label.add_theme_color_override("font_color", Color(0.6, 0.6, 0.6))
+	container.add_child(_claude_found_label)
+
+	_claude_model_option = _add_model_dropdown(container, "Model:", [])
+	_claude_model_option.tooltip_text = "default uses the model your Claude plan picks"
+
+	var mode_row := HBoxContainer.new()
+	container.add_child(mode_row)
+	var mode_lbl := Label.new()
+	mode_lbl.text = "Edits:"
+	mode_lbl.custom_minimum_size.x = 140
+	mode_row.add_child(mode_lbl)
+	_claude_mode_option = OptionButton.new()
+	for l in CLAUDE_MODE_LABELS:
+		_claude_mode_option.add_item(l)
+	_claude_mode_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	mode_row.add_child(_claude_mode_option)
+
+	container.add_child(HSeparator.new())
+
+	var auth_row := HBoxContainer.new()
+	container.add_child(auth_row)
+	var auth_lbl := Label.new()
+	auth_lbl.text = "Sign-in:"
+	auth_lbl.custom_minimum_size.x = 140
+	auth_row.add_child(auth_lbl)
+	var check_btn := Button.new()
+	check_btn.text = "Check"
+	check_btn.pressed.connect(_on_claude_check_pressed)
+	auth_row.add_child(check_btn)
+	var login_btn := Button.new()
+	login_btn.text = "Sign in…"
+	login_btn.tooltip_text = "Opens a terminal running `claude auth login`"
+	login_btn.pressed.connect(_on_claude_login_pressed)
+	auth_row.add_child(login_btn)
+	_claude_status_label = Label.new()
+	_claude_status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_claude_status_label.clip_text = true
+	_claude_status_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	auth_row.add_child(_claude_status_label)
+
+	var hint := Label.new()
+	hint.text = "Sign in once with `claude auth login`. GodotAI only runs the CLI; it never reads your Claude credentials."
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD
+	hint.add_theme_color_override("font_color", Color(0.6, 0.6, 0.6))
+	container.add_child(hint)
+	return container
+
+func _claude_exe() -> String:
+	return ClaudeCli.find(_claude_path_field.text if _claude_path_field else "")
+
+func _refresh_claude_found() -> void:
+	if not _claude_found_label:
+		return
+	var exe := _claude_exe()
+	if exe.is_empty():
+		_claude_found_label.text = "Claude Code CLI not found. Install it from %s, or enter its path above." % ClaudeCli.INSTALL_URL
+		_claude_found_label.add_theme_color_override("font_color", Color(0.9, 0.4, 0.35))
+	else:
+		_claude_found_label.text = "Using " + exe
+		_claude_found_label.add_theme_color_override("font_color", Color(0.6, 0.6, 0.6))
+
+func _on_claude_check_pressed() -> void:
+	var status := ClaudeCli.auth_status(_claude_exe())
+	_claude_status_label.text = str(status.get("text", ""))
+	_claude_status_label.tooltip_text = _claude_status_label.text
+	var ok: bool = status.get("logged_in", false)
+	_claude_status_label.add_theme_color_override("font_color", Color(0.4, 0.8, 0.4) if ok else Color(0.9, 0.4, 0.35))
+
+func _on_claude_login_pressed() -> void:
+	var err := ClaudeCli.open_login_terminal(_claude_exe())
+	if err.is_empty():
+		_claude_status_label.text = "Finish signing in in the terminal, then press Check."
+		_claude_status_label.add_theme_color_override("font_color", Color(0.6, 0.6, 0.6))
+	else:
+		_claude_status_label.text = err
+		_claude_status_label.add_theme_color_override("font_color", Color(0.9, 0.4, 0.35))
+	_claude_status_label.tooltip_text = _claude_status_label.text
 
 func _build_anthropic_tab() -> Control:
 	var container := VBoxContainer.new()
@@ -276,24 +378,6 @@ func _build_local_tab() -> Control:
 	_local_preset_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_local_preset_option.item_selected.connect(_on_local_preset_selected)
 	preset_row.add_child(_local_preset_option)
-
-	# Built-in proxy start/stop (only shown for Claude Proxy preset)
-	_proxy_control_row = HBoxContainer.new()
-	container.add_child(_proxy_control_row)
-	var proxy_lbl := Label.new()
-	proxy_lbl.text = "Built-in Proxy:"
-	proxy_lbl.custom_minimum_size.x = 140
-	_proxy_control_row.add_child(proxy_lbl)
-	_proxy_toggle_btn = Button.new()
-	_proxy_toggle_btn.text = "Start Proxy"
-	_proxy_toggle_btn.pressed.connect(_on_proxy_toggle_pressed)
-	_proxy_control_row.add_child(_proxy_toggle_btn)
-	_proxy_status_label = Label.new()
-	_proxy_status_label.text = "Stopped"
-	_proxy_status_label.add_theme_color_override("font_color", Color(0.6, 0.6, 0.6))
-	_proxy_status_label.custom_minimum_size.x = 120
-	_proxy_control_row.add_child(_proxy_status_label)
-	_proxy_control_row.visible = false
 
 	# Endpoint URL
 	var url_row := HBoxContainer.new()
@@ -564,10 +648,6 @@ func _on_local_preset_selected(index: int) -> void:
 	if index < 0 or index >= LOCAL_PRESET_KEYS.size():
 		return
 	var key := LOCAL_PRESET_KEYS[index]
-	if _proxy_control_row:
-		_proxy_control_row.visible = (key == "claude_proxy")
-		if _proxy_control_row.visible:
-			_update_proxy_button_state()
 	var url: String = LOCAL_PRESETS[key]
 	if url.is_empty():
 		return  # "Custom" — leave URL field for manual editing
@@ -577,34 +657,6 @@ func _on_local_preset_selected(index: int) -> void:
 		local.set_endpoint_url(url)
 		local.clear_model_cache()
 		_start_model_fetch("local")
-
-# --- Claude Proxy controls ---
-
-func _on_proxy_toggle_pressed() -> void:
-	if _is_proxy_running_callable.is_valid() and _is_proxy_running_callable.call():
-		if _stop_proxy_callable.is_valid():
-			_stop_proxy_callable.call()
-		_update_proxy_button_state()
-	else:
-		var error: String = ""
-		if _start_proxy_callable.is_valid():
-			error = str(_start_proxy_callable.call())
-		if not error.is_empty():
-			_proxy_status_label.text = error
-			_proxy_status_label.add_theme_color_override("font_color", Color(0.9, 0.3, 0.3))
-			return
-		_update_proxy_button_state()
-		# Give the server a moment to start, then verify connection by fetching models.
-		get_tree().create_timer(1.5).timeout.connect(func(): _start_model_fetch("local"))
-
-func _update_proxy_button_state() -> void:
-	if not _proxy_toggle_btn or not _proxy_status_label:
-		return
-	var running: bool = _is_proxy_running_callable.is_valid() and _is_proxy_running_callable.call()
-	_proxy_toggle_btn.text = "Stop Proxy" if running else "Start Proxy"
-	_proxy_status_label.text = "Running" if running else "Stopped"
-	var color: Color = Color(0.4, 0.8, 0.4) if running else Color(0.6, 0.6, 0.6)
-	_proxy_status_label.add_theme_color_override("font_color", color)
 
 # --- Populate / Save ---
 
@@ -639,6 +691,15 @@ func _populate_fields() -> void:
 		var openai := _provider_manager.get_provider("openai")
 		_populate_model_dropdown(_openai_model_option, openai.get_all_models(), _settings.openai_model)
 
+	# Claude Code
+	_claude_path_field.text = _settings.claude_code_path
+	var claude_models: Array[String] = ClaudeCodeProvider.new().get_available_models()
+	if not claude_models.has(_settings.claude_code_model):
+		claude_models.append(_settings.claude_code_model)
+	_populate_model_dropdown(_claude_model_option, claude_models, _settings.claude_code_model)
+	_claude_mode_option.selected = maxi(0, CLAUDE_MODES.find(_settings.claude_code_permission_mode))
+	_refresh_claude_found()
+
 	# Anthropic
 	_anthropic_key_field.text = _settings.anthropic_api_key
 	_anthropic_temp_slider.value = _settings.anthropic_temperature
@@ -661,11 +722,6 @@ func _populate_fields() -> void:
 		if preset_idx < 0:
 			preset_idx = LOCAL_PRESET_KEYS.find("custom")
 		_local_preset_option.selected = preset_idx
-		var preset_key := LOCAL_PRESET_KEYS[preset_idx] if preset_idx >= 0 else "custom"
-		if _proxy_control_row:
-			_proxy_control_row.visible = (preset_key == "claude_proxy")
-			if _proxy_control_row.visible:
-				_update_proxy_button_state()
 		_local_endpoint_field.text = _settings.local_endpoint_url
 		_local_key_field.text = _settings.local_api_key
 		_local_temp_slider.value = _settings.local_temperature
@@ -692,6 +748,10 @@ func _on_save() -> void:
 	_settings.shortcut_focus_chat = _focus_chat_shortcut_btn.text
 	_settings.shortcut_send_code = _send_code_shortcut_btn.text
 	_settings.shortcut_send_message = _send_msg_shortcut_btn.text
+
+	_settings.claude_code_path = _claude_path_field.text.strip_edges()
+	_settings.claude_code_model = _claude_model_option.get_item_text(_claude_model_option.selected) if _claude_model_option.selected >= 0 else "default"
+	_settings.claude_code_permission_mode = CLAUDE_MODES[maxi(0, _claude_mode_option.selected)]
 
 	_settings.anthropic_api_key = _anthropic_key_field.text.strip_edges()
 	_settings.anthropic_model = _anthropic_model_option.get_item_text(_anthropic_model_option.selected)
