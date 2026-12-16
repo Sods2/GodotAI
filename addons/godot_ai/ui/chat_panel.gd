@@ -3,12 +3,16 @@ class_name ChatPanel
 extends Control
 
 ## Main chat panel shown in the Godot editor right dock.
-## Contains: toolbar (settings, clear, provider/model selector),
-##           scrollable message history, and input area.
+## Contains: slim header (title, new chat, settings), scrollable message
+##           history, and a rounded input box holding the context chip,
+##           provider/model picker and a combined Send/Stop button.
 
 signal settings_saved(settings: AISettings)
 
 const HISTORY_DIR := "user://godot_ai_history"
+const NEW_CHAT_TITLE := "New chat"
+const PROVIDER_LABELS := ["Anthropic", "OpenAI", "OpenRouter", "Local"]  # same order as ProviderManager.PROVIDER_KEYS
+const _MENU_PROVIDER_BASE := 1000  # popup ids >= this select a provider; lower ids are model indices
 
 var _provider_manager: ProviderManager = null
 var _settings: AISettings = null
@@ -31,16 +35,22 @@ var _welcome_label: Label = null
 var _thinking_timer: Timer = null
 var _thinking_label: Label = null
 var _thinking_dot_count: int = 0
+var _thinking_started_ms: int = 0
 
 # UI nodes
 var _message_list: VBoxContainer
 var _scroll_container: ScrollContainer
 var _input_field: TextEdit
-var _send_button: Button
-var _cancel_button: Button
-var _provider_option: OptionButton
-var _model_option: OptionButton
+var _send_button: Button  # doubles as Stop while waiting
+var _model_menu: MenuButton
+var _menu_models: PackedStringArray = []
 var _status_label: Label
+var _title_label: Label
+var _hint_label: Label
+var _context_chip: Button
+var _input_box: PanelContainer
+var _list_margin: MarginContainer
+var _ctrl_row: HBoxContainer
 
 ## Inject dependencies after construction. Separate from _ready() because
 ## _ready() fires before the caller has connected providers and settings.
@@ -81,67 +91,52 @@ func _build_ui() -> void:
 
 	var vbox := VBoxContainer.new()
 	vbox.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	vbox.add_theme_constant_override("separation", 4)
+	vbox.add_theme_constant_override("separation", 0)
 	add_child(vbox)
 
-	# --- Toolbar: fully stacked so every control fits at default dock width ---
-	var toolbar := VBoxContainer.new()
-	toolbar.add_theme_constant_override("separation", 2)
-	vbox.add_child(toolbar)
+	# --- Header: one slim row (title, new chat, settings) ---
+	var header_panel := PanelContainer.new()
+	var header_style := AIStyle.rounded(Color(0, 0, 0, 0), 0, 0, 0)
+	header_style.content_margin_left = 12
+	header_style.content_margin_right = 6
+	header_style.content_margin_top = 4
+	header_style.content_margin_bottom = 4
+	header_style.border_color = AIStyle.border()
+	header_style.border_width_bottom = 1
+	header_panel.add_theme_stylebox_override("panel", header_style)
+	vbox.add_child(header_panel)
 
-	# Row 1: Settings + Clear first (never after an expand-fill status label)
-	var action_row := HFlowContainer.new()
-	action_row.add_theme_constant_override("h_separation", 4)
-	action_row.add_theme_constant_override("v_separation", 2)
-	toolbar.add_child(action_row)
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 2)
+	header_panel.add_child(header)
 
-	var settings_btn := Button.new()
-	settings_btn.text = "Settings"
-	settings_btn.focus_mode = Control.FOCUS_NONE
+	_title_label = Label.new()
+	_title_label.text = NEW_CHAT_TITLE
+	_title_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_title_label.clip_text = true
+	_title_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_title_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_title_label.custom_minimum_size.x = 0
+	header.add_child(_title_label)
+
+	var new_chat_btn := AIStyle.icon_button("Add", "New chat (clears this conversation)", "New")
+	new_chat_btn.pressed.connect(_on_clear_pressed)
+	header.add_child(new_chat_btn)
+
+	var settings_btn := AIStyle.icon_button("Tools", "Settings", "Settings")
 	settings_btn.pressed.connect(_on_settings_pressed)
-	action_row.add_child(settings_btn)
+	header.add_child(settings_btn)
 
-	var clear_btn := Button.new()
-	clear_btn.text = "Clear"
-	clear_btn.focus_mode = Control.FOCUS_NONE
-	clear_btn.pressed.connect(_on_clear_pressed)
-	action_row.add_child(clear_btn)
-
-	# Row 2: status on its own line so it cannot push buttons off-screen
+	# Status line: hidden unless there is something to say.
 	_status_label = Label.new()
 	_status_label.text = ""
+	_status_label.visible = false
 	_status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_status_label.clip_text = true
 	_status_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_status_label.add_theme_color_override("font_color", Color(0.6, 0.6, 0.6))
-	toolbar.add_child(_status_label)
-
-	# Row 3: Provider dropdown full width (no side label — tooltip instead)
-	_provider_option = OptionButton.new()
-	_provider_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_provider_option.clip_text = true
-	_provider_option.fit_to_longest_item = false
-	_provider_option.custom_minimum_size.x = 0
-	_provider_option.tooltip_text = "Provider"
-	_provider_option.add_item("Anthropic", 0)
-	_provider_option.add_item("OpenAI", 1)
-	_provider_option.add_item("OpenRouter", 2)
-	_provider_option.add_item("Local", 3)
-	_provider_option.set_item_tooltip(3, "Local (Ollama / LM Studio / llama.cpp)")
-	_provider_option.item_selected.connect(_on_provider_changed)
-	toolbar.add_child(_provider_option)
-
-	# Row 4: Model dropdown full width
-	_model_option = OptionButton.new()
-	_model_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_model_option.clip_text = true
-	_model_option.fit_to_longest_item = false
-	_model_option.custom_minimum_size.x = 0
-	_model_option.tooltip_text = "Model"
-	_model_option.item_selected.connect(_on_model_changed)
-	toolbar.add_child(_model_option)
-
-	vbox.add_child(HSeparator.new())
+	_status_label.add_theme_color_override("font_color", AIStyle.muted())
+	_status_label.add_theme_stylebox_override("normal", AIStyle.rounded(Color(0, 0, 0, 0), 0, 12, 2))
+	vbox.add_child(_status_label)
 
 	# --- Message history ---
 	_scroll_container = ScrollContainer.new()
@@ -153,59 +148,275 @@ func _build_ui() -> void:
 	_scroll_container.scroll_deadzone = 32
 	vbox.add_child(_scroll_container)
 
+	var list_margin := MarginContainer.new()
+	list_margin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	list_margin.add_theme_constant_override("margin_left", 12)
+	list_margin.add_theme_constant_override("margin_right", 12)
+	list_margin.add_theme_constant_override("margin_top", 14)
+	list_margin.add_theme_constant_override("margin_bottom", 14)
+	_scroll_container.add_child(list_margin)
+	_list_margin = list_margin
+
 	_message_list = VBoxContainer.new()
 	_message_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_message_list.custom_minimum_size.x = 0
-	_message_list.add_theme_constant_override("separation", 12)
-	_scroll_container.add_child(_message_list)
+	_message_list.add_theme_constant_override("separation", 16)
+	list_margin.add_child(_message_list)
 	_scroll_container.resized.connect(_sync_message_list_width)
 	# Defer once so the first layout has a real width before bubbles measure.
 	call_deferred("_sync_message_list_width")
 
-	_welcome_label = Label.new()
-	_welcome_label.text = "GodotAI is ready. Open a script and ask a question.\n\nTip: Ctrl/Cmd+Enter to send."
-	_welcome_label.add_theme_color_override("font_color", Color(0.5, 0.5, 0.5))
-	_welcome_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_welcome_label.autowrap_mode = TextServer.AUTOWRAP_WORD
-	_welcome_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_message_list.add_child(_welcome_label)
+	_add_welcome_label()
 
-	vbox.add_child(HSeparator.new())
+	# --- Input: one rounded box holding the text field and a control row ---
+	var input_margin := MarginContainer.new()
+	input_margin.add_theme_constant_override("margin_left", 10)
+	input_margin.add_theme_constant_override("margin_right", 10)
+	input_margin.add_theme_constant_override("margin_top", 4)
+	input_margin.add_theme_constant_override("margin_bottom", 8)
+	vbox.add_child(input_margin)
 
-	# --- Input area: stacked so Send stays visible under ~190px docks ---
+	var input_outer := VBoxContainer.new()
+	input_outer.add_theme_constant_override("separation", 4)
+	input_margin.add_child(input_outer)
+
+	_input_box = PanelContainer.new()
+	_input_box.add_theme_stylebox_override("panel", _input_box_style(false))
+	input_outer.add_child(_input_box)
+
 	var input_col := VBoxContainer.new()
-	input_col.add_theme_constant_override("separation", 4)
-	vbox.add_child(input_col)
+	input_col.add_theme_constant_override("separation", 6)
+	_input_box.add_child(input_col)
 
 	_input_field = TextEdit.new()
-	_input_field.placeholder_text = "Ask GodotAI... (Ctrl/Cmd+Enter)"
+	_input_field.placeholder_text = "Ask GodotAI…"
 	_input_field.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
 	_input_field.scroll_fit_content_height = false
 	_input_field.custom_minimum_size = Vector2(0, 36)
 	_input_field.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_input_field.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	var clear_box := AIStyle.rounded(Color(0, 0, 0, 0), 0, 2, 0)
+	_input_field.add_theme_stylebox_override("normal", clear_box)
 	_input_field.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	_input_field.add_theme_stylebox_override("read_only", clear_box)
+	_input_field.add_theme_color_override("background_color", Color(0, 0, 0, 0))
 	_input_field.gui_input.connect(_on_input_gui_input)
 	_input_field.text_changed.connect(_on_input_text_changed)
+	_input_field.focus_entered.connect(_on_input_focus_changed.bind(true))
+	_input_field.focus_exited.connect(_on_input_focus_changed.bind(false))
 	input_col.add_child(_input_field)
 
-	var btn_row := HFlowContainer.new()
-	btn_row.add_theme_constant_override("h_separation", 4)
-	btn_row.add_theme_constant_override("v_separation", 2)
-	input_col.add_child(btn_row)
+	var ctrl_row := HBoxContainer.new()
+	ctrl_row.add_theme_constant_override("separation", 4)
+	input_col.add_child(ctrl_row)
+	_ctrl_row = ctrl_row
+	ctrl_row.resized.connect(_layout_ctrl_row)
 
+	# Active-script chip: shows which file is sent as context.
+	_context_chip = Button.new()
+	_context_chip.focus_mode = Control.FOCUS_NONE
+	_context_chip.icon = AIStyle.icon("Script")
+	_context_chip.clip_text = true
+	_context_chip.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_context_chip.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_context_chip.tooltip_text = "The open script is sent as context with each message"
+	_context_chip.mouse_filter = Control.MOUSE_FILTER_PASS
+	_context_chip.add_theme_stylebox_override("normal",
+		AIStyle.rounded(AIStyle.base(), 6, 8, 2, AIStyle.border(), 1))
+	_context_chip.add_theme_stylebox_override("hover",
+		AIStyle.rounded(AIStyle.base(), 6, 8, 2, AIStyle.border(), 1))
+	_context_chip.add_theme_stylebox_override("pressed",
+		AIStyle.rounded(AIStyle.base(), 6, 8, 2, AIStyle.border(), 1))
+	_context_chip.add_theme_color_override("font_color", AIStyle.muted())
+	_context_chip.add_theme_color_override("font_hover_color", AIStyle.muted())
+	_context_chip.add_theme_color_override("icon_normal_color", AIStyle.muted())
+	_context_chip.visible = false
+	ctrl_row.add_child(_context_chip)
+
+	var spacer := Control.new()
+	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	spacer.custom_minimum_size.x = 0
+	ctrl_row.add_child(spacer)
+
+	# Provider + model picker in one quiet chip.
+	_model_menu = MenuButton.new()
+	_model_menu.flat = true
+	_model_menu.focus_mode = Control.FOCUS_NONE
+	_model_menu.clip_text = true
+	_model_menu.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_model_menu.size_flags_horizontal = Control.SIZE_SHRINK_END
+	_model_menu.tooltip_text = "Provider and model"
+	_model_menu.icon = AIStyle.icon("GuiDropdown")
+	_model_menu.icon_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_model_menu.add_theme_color_override("font_color", AIStyle.muted())
+	_model_menu.add_theme_color_override("font_hover_color", AIStyle.text())
+	_model_menu.add_theme_color_override("icon_normal_color", AIStyle.muted())
+	_model_menu.add_theme_stylebox_override("hover", AIStyle.rounded(AIStyle.base(), 5, 6, 2))
+	_model_menu.add_theme_stylebox_override("normal", AIStyle.rounded(Color(0, 0, 0, 0), 5, 6, 2))
+	_model_menu.about_to_popup.connect(_rebuild_model_menu)
+	_model_menu.get_popup().id_pressed.connect(_on_model_menu_id_pressed)
+	ctrl_row.add_child(_model_menu)
+
+	# Send / Stop share one accent button.
 	_send_button = Button.new()
-	_send_button.text = "Send"
-	_send_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_send_button.pressed.connect(_on_send_pressed)
-	btn_row.add_child(_send_button)
+	_send_button.focus_mode = Control.FOCUS_NONE
+	_send_button.custom_minimum_size = Vector2(28, 28)
+	_send_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_send_button.expand_icon = false
+	for state in ["normal", "hover", "pressed", "disabled"]:
+		var c := AIStyle.ACCENT
+		if state == "hover":
+			c = AIStyle.ACCENT.lightened(0.1)
+		elif state == "pressed":
+			c = AIStyle.ACCENT.darkened(0.1)
+		elif state == "disabled":
+			c = AIStyle.ACCENT.darkened(0.45)
+		_send_button.add_theme_stylebox_override(state, AIStyle.rounded(c, 8, 6, 6))
+	for key in ["icon_normal_color", "icon_hover_color", "icon_pressed_color", "font_color", "font_hover_color", "font_pressed_color"]:
+		_send_button.add_theme_color_override(key, AIStyle.ACCENT_TEXT)
+	_send_button.pressed.connect(_on_send_or_stop_pressed)
+	ctrl_row.add_child(_send_button)
 
-	_cancel_button = Button.new()
-	_cancel_button.text = "Cancel"
-	_cancel_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_cancel_button.visible = false
-	_cancel_button.pressed.connect(_on_cancel_pressed)
-	btn_row.add_child(_cancel_button)
+	_hint_label = Label.new()
+	_hint_label.add_theme_color_override("font_color", AIStyle.muted())
+	_hint_label.clip_text = true
+	_hint_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_hint_label.custom_minimum_size.x = 0
+	input_outer.add_child(_hint_label)
+
+	_apply_chrome_font_sizes()
+	_update_send_button()
+	_update_hint_label()
+	_connect_script_editor()
+
+## Chips clip their text, so give each a min width that fits its text but never
+## more than the row can spare. Keeps narrow docks (~190px) from being forced wider.
+func _layout_ctrl_row() -> void:
+	if not _ctrl_row or not _send_button:
+		return
+	var sep := _ctrl_row.get_theme_constant("separation")
+	var avail := _ctrl_row.size.x - _send_button.get_combined_minimum_size().x - sep * 3
+	avail = maxf(avail, 0.0)
+	var model_w := minf(_natural_width(_model_menu), avail * (0.5 if _context_chip.visible else 1.0))
+	_model_menu.custom_minimum_size.x = model_w
+	if _context_chip.visible:
+		_context_chip.custom_minimum_size.x = minf(_natural_width(_context_chip), avail - model_w)
+
+func _natural_width(b: Button) -> float:
+	if b == null:
+		return 0.0
+	var font := b.get_theme_font("font")
+	var fs := b.get_theme_font_size("font_size")
+	var w := font.get_string_size(b.text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x if font else 0.0
+	if b.icon:
+		w += b.icon.get_width() + b.get_theme_constant("h_separation")
+	var sb := b.get_theme_stylebox("normal")
+	if sb:
+		w += sb.get_margin(SIDE_LEFT) + sb.get_margin(SIDE_RIGHT)
+	return ceilf(w) + 2.0
+
+func _input_box_style(focused: bool) -> StyleBoxFlat:
+	var border := AIStyle.border_strong() if not focused else AIStyle.ACCENT.darkened(0.15)
+	return AIStyle.rounded(AIStyle.surface(), 12, 10, 8, border, 1)
+
+func _on_input_focus_changed(focused: bool) -> void:
+	if _input_box:
+		_input_box.add_theme_stylebox_override("panel", _input_box_style(focused))
+
+func _add_welcome_label() -> void:
+	_welcome_label = Label.new()
+	_welcome_label.text = "Ask about the open script or scene.\nEnter to send, Shift+Enter for a new line."
+	_welcome_label.add_theme_color_override("font_color", AIStyle.muted())
+	_welcome_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_welcome_label.autowrap_mode = TextServer.AUTOWRAP_WORD
+	_welcome_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_message_list.add_child(_welcome_label)
+
+## Size the panel chrome (title, chips, hints) relative to the message font size.
+func _apply_chrome_font_sizes() -> void:
+	var fs := _get_editor_font_size()
+	var small := maxi(10, fs - 4)
+	if _title_label:
+		_title_label.add_theme_font_size_override("font_size", maxi(11, fs - 2))
+	if _status_label:
+		_status_label.add_theme_font_size_override("font_size", small)
+	if _hint_label:
+		_hint_label.add_theme_font_size_override("font_size", small)
+	if _context_chip:
+		_context_chip.add_theme_font_size_override("font_size", small)
+	if _model_menu:
+		_model_menu.add_theme_font_size_override("font_size", small)
+	_layout_ctrl_row.call_deferred()
+	if _input_field:
+		_input_field.add_theme_font_size_override("font_size", fs)
+
+## Keep the header title in sync with the conversation (first user message).
+func _update_title() -> void:
+	if not _title_label:
+		return
+	var title := NEW_CHAT_TITLE
+	for m in _messages:
+		if m.get("role") == "user":
+			title = String(m.get("content", "")).strip_edges().replace("\n", " ")
+			break
+	if title.length() > 80:
+		title = title.substr(0, 80) + "…"
+	_title_label.text = title
+	_title_label.tooltip_text = title
+
+func _update_hint_label() -> void:
+	if not _hint_label:
+		return
+	var custom := _settings.shortcut_send_message if _settings else "Ctrl+Enter"
+	var hint := "Enter to send · Shift+Enter for a new line"
+	if not custom.is_empty() and custom != "Enter" and custom != "Ctrl+Enter":
+		hint += " · %s also sends" % custom
+	_hint_label.text = hint
+
+func _update_send_button() -> void:
+	if not _send_button:
+		return
+	if _is_waiting:
+		var stop_icon := AIStyle.icon("Stop")
+		_send_button.icon = stop_icon
+		_send_button.text = "" if stop_icon else "Stop"
+		_send_button.tooltip_text = "Stop"
+		_send_button.disabled = false
+	else:
+		var send_icon := AIStyle.icon("ArrowUp")
+		_send_button.icon = send_icon
+		_send_button.text = "" if send_icon else "Send"
+		_send_button.tooltip_text = "Send"
+		_send_button.disabled = _input_field == null or _input_field.text.strip_edges().is_empty()
+
+func _on_send_or_stop_pressed() -> void:
+	if _is_waiting:
+		_on_cancel_pressed()
+	else:
+		_on_send_pressed()
+
+# --- Active script chip ---
+
+func _connect_script_editor() -> void:
+	if not Engine.is_editor_hint():
+		return
+	var se := EditorInterface.get_script_editor()
+	if se and not se.editor_script_changed.is_connected(_on_editor_script_changed):
+		se.editor_script_changed.connect(_on_editor_script_changed)
+	if se:
+		_on_editor_script_changed(se.get_current_script())
+
+func _on_editor_script_changed(script: Script) -> void:
+	if not _context_chip:
+		return
+	if script == null or script.resource_path.is_empty():
+		_context_chip.visible = false
+		_layout_ctrl_row.call_deferred()
+		return
+	_context_chip.text = script.resource_path.get_file()
+	_context_chip.tooltip_text = "%s is sent as context with each message" % script.resource_path
+	_context_chip.visible = true
+	_layout_ctrl_row.call_deferred()
 
 func _sync_message_list_width() -> void:
 	if _scroll_container == null or _message_list == null:
@@ -215,14 +426,20 @@ func _sync_message_list_width() -> void:
 	if vbar and vbar.visible:
 		w -= vbar.size.x
 	# Floor at 1 so fit_content RichTextLabels get a real wrap width.
-	_message_list.custom_minimum_size.x = maxf(w, 1.0)
-	_message_list.size.x = _message_list.custom_minimum_size.x
+	# The margin container owns the side padding; the list fills what is left.
+	if _list_margin:
+		_list_margin.custom_minimum_size.x = maxf(w, 1.0)
+		_list_margin.size.x = _list_margin.custom_minimum_size.x
 
 ## Save history and disconnect provider signals to avoid dangling references.
 ## Also frees the settings dialog since it's not part of the scene tree hierarchy.
 func _exit_tree() -> void:
 	_save_history()
 	_stop_thinking_indicator()
+	if Engine.is_editor_hint():
+		var se := EditorInterface.get_script_editor()
+		if se and se.editor_script_changed.is_connected(_on_editor_script_changed):
+			se.editor_script_changed.disconnect(_on_editor_script_changed)
 	if _provider_manager:
 		if _provider_manager.response_token.is_connected(_on_token):
 			_provider_manager.response_token.disconnect(_on_token)
@@ -247,9 +464,11 @@ func _get_editor_font_size() -> int:
 
 func _start_thinking_indicator() -> void:
 	_thinking_dot_count = 0
+	_thinking_started_ms = Time.get_ticks_msec()
 	_thinking_label = Label.new()
-	_thinking_label.text = "Thinking"
-	_thinking_label.add_theme_color_override("font_color", Color(0.5, 0.5, 0.5))
+	_thinking_label.text = "* Thinking"
+	_thinking_label.add_theme_color_override("font_color", AIStyle.ACCENT)
+	_thinking_label.add_theme_font_size_override("font_size", maxi(10, _get_editor_font_size() - 2))
 	_message_list.add_child(_thinking_label)
 
 	if not _thinking_timer:
@@ -270,7 +489,10 @@ func _stop_thinking_indicator() -> void:
 func _on_thinking_tick() -> void:
 	_thinking_dot_count = (_thinking_dot_count + 1) % 4
 	if _thinking_label and is_instance_valid(_thinking_label):
-		_thinking_label.text = "Thinking" + ".".repeat(_thinking_dot_count)
+		var spinner: String = ["*", "+", "x", "+"][_thinking_dot_count]
+		var secs := int((Time.get_ticks_msec() - _thinking_started_ms) / 1000)
+		var elapsed := "  %ds" % secs if secs >= 1 else ""
+		_thinking_label.text = "%s Thinking%s%s" % [spinner, ".".repeat(_thinking_dot_count), elapsed]
 
 # --- Message layout ---
 
@@ -285,11 +507,15 @@ func _add_message_to_list(display: MessageDisplay, role: MessageDisplay.Role) ->
 # --- Input ---
 
 func _on_input_gui_input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed:
+	if event is InputEventKey and event.pressed and not event.echo:
+		var key := event as InputEventKey
+		var is_enter := key.keycode == KEY_ENTER or key.keycode == KEY_KP_ENTER
+		# Plain Enter sends; Shift+Enter falls through to TextEdit for a new line.
+		var plain_enter := is_enter and not (key.shift_pressed or key.alt_pressed)
 		var parsed := AISettings.parse_shortcut(_settings.shortcut_send_message if _settings else "Ctrl+Enter")
-		if AISettings.matches_event(event as InputEventKey, parsed):
+		if plain_enter or AISettings.matches_event(key, parsed):
 			_on_send_pressed()
-			get_viewport().set_input_as_handled()
+			_input_field.accept_event()
 
 func _on_input_text_changed() -> void:
 	# Cap growth so a large Ctrl+Shift+/ paste cannot cover the conversation.
@@ -305,6 +531,7 @@ func _on_input_text_changed() -> void:
 	# Also clamp the current size so the control cannot keep a taller layout
 	if _input_field.size.y > _input_field.custom_minimum_size.y:
 		_input_field.size.y = _input_field.custom_minimum_size.y
+	_update_send_button()
 
 func _on_send_pressed() -> void:
 	var text := _input_field.text.strip_edges()
@@ -313,6 +540,7 @@ func _on_send_pressed() -> void:
 	_input_field.text = ""
 	_input_field.custom_minimum_size.y = 36
 	_send_message(text)
+	_update_send_button()
 
 ## Orchestrate sending a user message: display it, build context with GDScript hints
 ## (only on the first message to avoid redundant token cost), and forward to provider.
@@ -331,6 +559,7 @@ func _send_message(user_text: String) -> void:
 
 	# Add to conversation history
 	_messages.append({"role": "user", "content": user_text})
+	_update_title()
 
 	# Show animated thinking indicator in message area
 	_start_thinking_indicator()
@@ -418,6 +647,8 @@ func _on_clear_pressed() -> void:
 	_hints_sent = false
 	_set_status("")
 	_delete_history()
+	_add_welcome_label()
+	_update_title()
 
 ## Stop accepting stream UI updates, flip out of waiting, and cancel the provider.
 ## Order matters: bump gen + clear waiting + suppress errors first so in-flight
@@ -508,6 +739,8 @@ func _on_settings_saved(settings: AISettings) -> void:
 		_provider_manager.apply_settings(settings)
 	_refresh_provider_ui()
 	settings_saved.emit(settings)
+	_apply_chrome_font_sizes()
+	_update_hint_label()
 	var font_size := _get_editor_font_size()
 	for wrapper in _message_list.get_children():
 		for child in wrapper.get_children():
@@ -541,12 +774,46 @@ func _on_models_fetch_failed(provider_key: String, error: String) -> void:
 		_add_message_to_list(error_display, MessageDisplay.Role.ASSISTANT)
 		_scroll_to_bottom()
 
-func _on_model_changed(index: int) -> void:
+## Rebuild the picker popup each time it opens: a Provider section, then the
+## active provider's models. Radio checks mark the current choices.
+func _rebuild_model_menu() -> void:
+	var popup := _model_menu.get_popup()
+	popup.clear()
 	if not _provider_manager:
+		return
+	var active := _provider_manager.get_active_provider_name()
+	popup.add_separator("Provider")
+	for i in ProviderManager.PROVIDER_KEYS.size():
+		popup.add_radio_check_item(PROVIDER_LABELS[i], _MENU_PROVIDER_BASE + i)
+		popup.set_item_checked(popup.get_item_index(_MENU_PROVIDER_BASE + i), ProviderManager.PROVIDER_KEYS[i] == active)
+	popup.add_separator("Model")
+	var provider := _provider_manager.get_active_provider()
+	_menu_models = _models_for(provider)
+	for i in _menu_models.size():
+		popup.add_radio_check_item(_menu_models[i], i)
+		popup.set_item_checked(popup.get_item_index(i), provider != null and _menu_models[i] == provider.model)
+
+func _on_model_menu_id_pressed(id: int) -> void:
+	if id >= _MENU_PROVIDER_BASE:
+		_on_provider_changed(id - _MENU_PROVIDER_BASE)
+		return
+	if not _provider_manager or id < 0 or id >= _menu_models.size():
 		return
 	var provider := _provider_manager.get_active_provider()
 	if provider:
-		provider.model = _model_option.get_item_text(index)
+		provider.model = _menu_models[id]
+	_refresh_model_dropdown()
+
+## The provider's known models, plus its current model if that is a custom one.
+func _models_for(provider) -> PackedStringArray:
+	var out := PackedStringArray()
+	if provider == null:
+		return out
+	for m in provider.get_all_models():
+		out.append(m)
+	if not provider.model.is_empty() and not out.has(provider.model):
+		out.append(provider.model)
+	return out
 
 func _on_insert_code(code: String) -> void:
 	if not ContextBuilder.insert_at_cursor(code):
@@ -554,34 +821,20 @@ func _on_insert_code(code: String) -> void:
 		DisplayServer.clipboard_set(code)
 
 func _refresh_provider_ui() -> void:
-	if not _provider_manager or not _provider_option:
+	_refresh_model_dropdown()
+
+## Update the picker chip's label to the active model (or provider if no model).
+func _refresh_model_dropdown() -> void:
+	if not _provider_manager or not _model_menu:
 		return
 	var active := _provider_manager.get_active_provider_name()
 	var idx := ProviderManager.PROVIDER_KEYS.find(active)
-	_provider_option.selected = max(0, idx)
-	_refresh_model_dropdown()
-
-## Rebuild the model dropdown from the provider's known models. If the current
-## model isn't in the list (e.g. a custom model), append it so it stays selected.
-func _refresh_model_dropdown() -> void:
-	if not _provider_manager or not _model_option:
-		return
+	var provider_label: String = PROVIDER_LABELS[max(0, idx)]
 	var provider := _provider_manager.get_active_provider()
-	if not provider:
-		return
-	_model_option.clear()
-	for m in provider.get_all_models():
-		_model_option.add_item(m)
-	# Select the current model; append it if not in the list
-	var found := false
-	for i in _model_option.item_count:
-		if _model_option.get_item_text(i) == provider.model:
-			_model_option.selected = i
-			found = true
-			break
-	if not found and not provider.model.is_empty():
-		_model_option.add_item(provider.model)
-		_model_option.selected = _model_option.item_count - 1
+	var model: String = provider.model if provider else ""
+	_model_menu.text = model if not model.is_empty() else provider_label
+	_model_menu.tooltip_text = "%s · %s" % [provider_label, model if not model.is_empty() else "no model"]
+	_layout_ctrl_row.call_deferred()
 
 func _on_provider_models_updated(provider_key: String) -> void:
 	if provider_key == _provider_manager.get_active_provider_name():
@@ -589,15 +842,15 @@ func _on_provider_models_updated(provider_key: String) -> void:
 
 func _set_waiting(waiting: bool) -> void:
 	_is_waiting = waiting
-	_send_button.visible = not waiting
-	_cancel_button.visible = waiting
 	_input_field.editable = not waiting
+	_update_send_button()
 	if not waiting:
 		_set_status("")
 
 func _set_status(text: String) -> void:
 	if _status_label:
 		_status_label.text = text
+		_status_label.visible = not text.is_empty()
 
 # --- Chat history persistence ---
 
@@ -640,6 +893,7 @@ func _load_history() -> void:
 		return
 	_messages = parsed
 	_restore_messages_ui()
+	_update_title()
 	_scroll_to_bottom()
 
 ## Rebuild the UI from saved history. Unlike the live streaming path, this

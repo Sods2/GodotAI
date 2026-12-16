@@ -166,7 +166,8 @@ static func _parse_inline(text: String) -> String:
 			var end := s.find("`", i + 1)
 			if end != -1:
 				var code := s.substr(i + 1, end - i - 1)
-				result += "[code]%s[/code]" % code.replace("[", "[lb]")
+				# Tinted like an inline code chip in the chat; the mono font comes from the label theme.
+				result += "[color=#%s][code]%s[/code][/color]" % [AIStyle.inline_code_color().to_html(false), code.replace("[", "[lb]")]
 				i = end + 1
 				continue
 

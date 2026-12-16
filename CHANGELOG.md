@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+- Reskinned the chat panel to feel like Claude in VS Code:
+  - One slim header row with the conversation title, a New chat button and a Settings icon (replaces the stacked Settings/Clear/Provider/Model rows)
+  - User messages sit in a rounded card; assistant replies are plain text beside an accent dot, with no "You"/"Assistant" labels
+  - Code blocks are rounded, use the editor's code font and have icon buttons for Copy and Insert
+  - One rounded input box holds the open-script chip, a combined provider/model picker and a Send button that turns into Stop
+  - Enter sends and Shift+Enter adds a new line (the custom send shortcut still works)
+  - "Thinking" indicator shows elapsed time; inline `code` is tinted
+  - Colors follow the editor theme instead of being hardcoded
+- Bold and italic text in replies now match the chosen font size
+
 ## [1.1.4] - 2026-10-15
 
 - Cancel during connect/request no longer shows a fake “Local server unreachable” error bubble
