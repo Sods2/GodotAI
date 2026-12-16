@@ -124,12 +124,18 @@ def call_claude(prompt: str, system_prompt: str, model: str) -> str:
         "--print",
         "--output-format", "json",
         "--model", model,
+        # Chat only, like the other providers: no file, shell or web tools. In
+        # --print mode nobody can answer a permission prompt, so a tool call would
+        # just end the turn with "approve the write…". With tools off, Claude puts
+        # the code in its reply and the panel's Insert button applies it.
+        "--tools", "",
     ]
     if system_prompt:
         cmd += ["--system-prompt", system_prompt]
-    cmd.append(prompt)
+    # "--" ends the options: --tools takes a list and would otherwise swallow the prompt.
+    cmd += ["--", prompt]
 
-    log(f"[claude] running: claude --print --bare --output-format json --model {model} ...")
+    log(f"[claude] running: claude --print --output-format json --model {model} --tools '' ...")
     try:
         result = subprocess.run(
             cmd,
