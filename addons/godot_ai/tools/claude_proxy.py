@@ -124,12 +124,18 @@ def call_claude(prompt: str, system_prompt: str, model: str) -> str:
         "--print",
         "--output-format", "json",
         "--model", model,
+        # Chat only, like the other providers: no file, shell or web tools. In
+        # --print mode nobody can answer a permission prompt, so a tool call would
+        # just end the turn with "approve the write…". With tools off, Claude puts
+        # the code in its reply and the panel's Insert button applies it.
+        "--tools", "",
     ]
     if system_prompt:
         cmd += ["--system-prompt", system_prompt]
-    cmd.append(prompt)
+    # "--" ends the options: --tools takes a list and would otherwise swallow the prompt.
+    cmd += ["--", prompt]
 
-    log(f"[claude] running: claude --print --bare --output-format json --model {model} ...")
+    log(f"[claude] running: claude --print --output-format json --model {model} --tools '' ...")
     try:
         result = subprocess.run(
             cmd,
@@ -142,24 +148,40 @@ def call_claude(prompt: str, system_prompt: str, model: str) -> str:
     except subprocess.TimeoutExpired:
         raise RuntimeError("Claude CLI timed out after 120 seconds.")
 
-    if result.returncode != 0:
-        stderr = result.stderr.strip()
-        stdout = result.stdout.strip()
-        raise RuntimeError(stderr or stdout or f"claude exited with code {result.returncode}")
-
     raw = result.stdout.strip()
-    log(f"[claude] raw output: {raw[:200]}...")
+    log(f"[claude] exit={result.returncode} raw output: {raw[:200]}...")
 
     try:
-        data = json.loads(raw)
+        data = json.loads(raw) if raw else None
     except json.JSONDecodeError:
+        data = None
+
+    # With --output-format json the CLI reports failures as a JSON result object,
+    # often with a non-zero exit code. Pull out the human-readable part instead of
+    # forwarding the whole object.
+    if isinstance(data, dict) and (data.get("is_error") or result.returncode != 0):
+        raise RuntimeError(friendly_cli_error(str(data.get("result") or "")) or
+                           f"Claude CLI failed (exit code {result.returncode})")
+
+    if result.returncode != 0:
+        detail = result.stderr.strip() or raw
+        raise RuntimeError(friendly_cli_error(detail) or f"claude exited with code {result.returncode}")
+
+    if data is None:
         # Plain text fallback (shouldn't happen with --output-format json)
         return raw
 
-    if data.get("is_error"):
-        raise RuntimeError(data.get("result", "Unknown error from Claude CLI"))
-
     return data.get("result", "")
+
+
+def friendly_cli_error(message: str) -> str:
+    """Turn a raw Claude CLI error into one clear sentence the chat panel can show."""
+    msg = (message or "").strip()
+    low = msg.lower()
+    if "auth login" in low or "failed to authenticate" in low or "not logged in" in low:
+        return ("Claude sign-in expired. Run `claude auth login` in a terminal, "
+                "then send your message again.")
+    return msg
 
 
 # ---------------------------------------------------------------------------

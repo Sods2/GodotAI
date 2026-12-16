@@ -2,7 +2,8 @@
 class_name CodeBlock
 extends PanelContainer
 
-## Displays a code block with syntax highlighting, Copy and Insert at Cursor buttons.
+## Displays a code block with syntax highlighting and icon buttons for Copy and
+## Insert at Cursor.
 ## Used inside MessageDisplay to render fenced code blocks from AI responses.
 
 signal insert_requested(code: String)
@@ -39,56 +40,50 @@ func _build_ui() -> void:
 	clip_contents = true
 	custom_minimum_size.x = 0
 
-	# Outer panel style
-	var style := StyleBoxFlat.new()
-	style.bg_color = Color(0.13, 0.13, 0.13)
-	style.border_color = Color(0.3, 0.3, 0.3)
-	style.set_border_width_all(1)
-	style.set_corner_radius_all(4)
-	style.set_content_margin_all(0)
-	add_theme_stylebox_override("panel", style)
+	# Outer panel: rounded, bordered, recessed
+	add_theme_stylebox_override("panel",
+		AIStyle.rounded(AIStyle.sunken(), 8, 0, 0, AIStyle.border(), 1))
 
 	var vbox := VBoxContainer.new()
 	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	vbox.add_theme_constant_override("separation", 0)
 	add_child(vbox)
 
-	# Header: PanelContainer so the StyleBoxFlat is actually rendered (HBoxContainer has no "panel" slot).
+	# Header strip: PanelContainer so the StyleBoxFlat is actually rendered.
 	var header_panel := PanelContainer.new()
-	var header_style := StyleBoxFlat.new()
-	header_style.bg_color = Color(0.18, 0.18, 0.18)
-	header_style.set_content_margin(SIDE_LEFT, 8)
-	header_style.set_content_margin(SIDE_RIGHT, 8)
-	header_style.set_content_margin(SIDE_TOP, 4)
-	header_style.set_content_margin(SIDE_BOTTOM, 4)
+	var header_style := AIStyle.rounded(AIStyle.code_header(), 0, 0, 0)
+	header_style.corner_radius_top_left = 7
+	header_style.corner_radius_top_right = 7
+	header_style.content_margin_left = 10
+	header_style.content_margin_right = 4
+	header_style.content_margin_top = 2
+	header_style.content_margin_bottom = 2
+	header_style.border_color = AIStyle.border()
+	header_style.border_width_bottom = 1
 	header_panel.add_theme_stylebox_override("panel", header_style)
 	header_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	vbox.add_child(header_panel)
 
-	# Flow so Copy/Insert wrap under the lang label on narrow docks
-	var header := HFlowContainer.new()
-	header.add_theme_constant_override("h_separation", 4)
-	header.add_theme_constant_override("v_separation", 2)
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 2)
 	header_panel.add_child(header)
 
 	_lang_label = Label.new()
 	_lang_label.text = _language if not _language.is_empty() else "code"
-	_lang_label.add_theme_color_override("font_color", Color(0.6, 0.6, 0.7))
+	_lang_label.add_theme_color_override("font_color", AIStyle.muted())
 	_lang_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_lang_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_lang_label.clip_text = true
 	_lang_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	header.add_child(_lang_label)
 
-	_copy_btn = Button.new()
-	_copy_btn.text = "Copy"
-	_copy_btn.flat = true
+	_copy_btn = AIStyle.icon_button("ActionCopy", "Copy code", "Copy")
 	_copy_btn.pressed.connect(_on_copy)
 	header.add_child(_copy_btn)
 
-	_insert_btn = Button.new()
-	_insert_btn.text = "Insert"
-	_insert_btn.tooltip_text = "Insert at Cursor"
-	_insert_btn.flat = true
+	_insert_btn = AIStyle.icon_button("MoveDown", "Insert at cursor", "Insert")
+	if _insert_btn.icon:
+		_insert_btn.text = "Insert"
 	_insert_btn.pressed.connect(_on_insert)
 	header.add_child(_insert_btn)
 
@@ -100,8 +95,15 @@ func _build_ui() -> void:
 	_code_label.scroll_fit_content_height = true
 	_code_label.custom_minimum_size = Vector2(0, 40)
 	_code_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_code_label.add_theme_color_override("background_color", Color(0.13, 0.13, 0.13))
-	_code_label.add_theme_constant_override("line_spacing", 2)
+	_code_label.add_theme_color_override("background_color", Color(0, 0, 0, 0))
+	_code_label.add_theme_stylebox_override("normal", AIStyle.rounded(Color(0, 0, 0, 0), 0, 10, 8))
+	_code_label.add_theme_stylebox_override("read_only", AIStyle.rounded(Color(0, 0, 0, 0), 0, 10, 8))
+	_code_label.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	_code_label.add_theme_color_override("font_readonly_color", AIStyle.text())
+	_code_label.add_theme_constant_override("line_spacing", 3)
+	var mono := AIStyle.code_font()
+	if mono:
+		_code_label.add_theme_font_override("font", mono)
 	vbox.add_child(_code_label)
 
 	_apply_highlighter(_language)
@@ -160,14 +162,16 @@ func _setup_gdscript_highlighter(h: CodeHighlighter) -> void:
 	h.add_color_region("'", "'", Color(0.90, 0.70, 0.55))
 
 func _apply_font_size() -> void:
+	# Chrome is a step smaller than prose; code a touch smaller still, like an editor.
+	var small := maxi(10, _font_size - 3)
 	if _lang_label:
-		_lang_label.add_theme_font_size_override("font_size", _font_size)
+		_lang_label.add_theme_font_size_override("font_size", small)
 	if _copy_btn:
-		_copy_btn.add_theme_font_size_override("font_size", _font_size)
+		_copy_btn.add_theme_font_size_override("font_size", small)
 	if _insert_btn:
-		_insert_btn.add_theme_font_size_override("font_size", _font_size)
+		_insert_btn.add_theme_font_size_override("font_size", small)
 	if _code_label:
-		_code_label.add_theme_font_size_override("font_size", _font_size)
+		_code_label.add_theme_font_size_override("font_size", maxi(10, _font_size - 2))
 
 func _on_copy() -> void:
 	DisplayServer.clipboard_set(_code)

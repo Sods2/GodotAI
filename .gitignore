@@ -18,3 +18,7 @@ export_presets.cfg
 CLAUDE.md
 .claude/
 .mcp.json
+
+# Python
+__pycache__/
+*.pyc
