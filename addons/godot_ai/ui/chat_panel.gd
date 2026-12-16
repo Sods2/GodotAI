@@ -611,21 +611,21 @@ func _on_error(error: String) -> void:
 		return
 	_stop_thinking_indicator()
 	if _current_assistant_display:
-		_current_assistant_display.append_token("\n\n[Error: %s]" % error)
+		# Keep whatever streamed so far, then show the error card under it.
 		_current_assistant_display.finish_streaming()
 		_current_assistant_display = null
-	else:
-		# No tokens received yet — create a display for the error
-		var error_display := MessageDisplay.create_assistant_placeholder(_get_editor_font_size())
-		error_display.append_token("[Error: %s]" % error)
-		error_display.finish_streaming()
-		_add_message_to_list(error_display, MessageDisplay.Role.ASSISTANT)
-	# Remove the pending user message from history AND the UI bubble
+	var error_display := MessageDisplay.create_error_message(error, _get_editor_font_size())
+	_add_message_to_list(error_display, MessageDisplay.Role.ASSISTANT)
+	# Remove the pending user message from history AND the UI bubble, and put
+	# its text back in the input so it can be resent after fixing the problem.
 	if not _messages.is_empty() and _messages.back().get("role") == "user":
-		_messages.pop_back()
+		var unsent: String = _messages.pop_back().get("content", "")
+		if _input_field and _input_field.text.strip_edges().is_empty():
+			_input_field.text = unsent
+			_on_input_text_changed()
 	_remove_last_user_bubble()
+	_update_title()
 	_set_waiting(false)
-	_set_status("Error")
 	_scroll_to_bottom()
 
 ## Stop the active stream and roll back any partial state: finishes the
@@ -766,11 +766,9 @@ func _on_models_fetch_failed(provider_key: String, error: String) -> void:
 		# Cancel-while-connecting previously left a fake "Ollama unreachable" assistant bubble.
 		if _is_waiting or _suppress_transport_errors:
 			return
-		var error_display := MessageDisplay.create_assistant_placeholder(_get_editor_font_size())
-		error_display.append_token(
-			"[Error: Local server unreachable]\n%s\n\nMake sure Ollama is running (ollama serve) and the endpoint URL is correct in Settings." % error
-		)
-		error_display.finish_streaming()
+		var error_display := MessageDisplay.create_error_message(
+			"Local server unreachable: %s\n\nMake sure Ollama is running (ollama serve) and the endpoint URL is correct in Settings." % error,
+			_get_editor_font_size())
 		_add_message_to_list(error_display, MessageDisplay.Role.ASSISTANT)
 		_scroll_to_bottom()
 

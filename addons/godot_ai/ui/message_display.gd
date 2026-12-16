@@ -22,6 +22,7 @@ var _streaming_label: RichTextLabel = null
 var _streaming_text: String = ""
 # Assistant messages put their segments in this column, right of the accent dot.
 var _content: VBoxContainer = null
+var _is_error: bool = false
 
 func _ready() -> void:
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -61,6 +62,19 @@ static func create_assistant_message(text: String, font_size: int = 18) -> Messa
 	msg._full_text = text
 	msg._build_assistant_shell()
 	msg._render_assistant_message(text)
+	return msg
+
+## Factory: an error card in the assistant's slot. Shows a short title, the
+## readable message and a hint; "Copy details" copies the raw error.
+## Not stored in history (the chat panel treats it as ephemeral).
+static func create_error_message(raw_error: String, font_size: int = 18) -> MessageDisplay:
+	var msg := MessageDisplay.new()
+	msg._role = Role.ASSISTANT
+	msg._font_size = font_size
+	msg._is_error = true
+	msg._full_text = raw_error
+	msg._build_assistant_shell(AIStyle.error_color())
+	msg._build_error_card(AIErrorFormat.describe(raw_error))
 	return msg
 
 ## Append a raw token during streaming. Uses to_bbcode() for lightweight
@@ -116,7 +130,7 @@ func _build_user_message(text: String) -> void:
 	row.add_child(copy_btn)
 
 ## Assistant turn: an accent dot in the gutter, then plain flowing content.
-func _build_assistant_shell() -> void:
+func _build_assistant_shell(dot_color: Color = AIStyle.ACCENT) -> void:
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 10)
 	row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -128,7 +142,7 @@ func _build_assistant_shell() -> void:
 	gutter.add_theme_constant_override("margin_top", maxi(4, int(_font_size * 0.45)))
 	gutter.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
 	gutter.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	gutter.add_child(AIStyle.dot(AIStyle.ACCENT))
+	gutter.add_child(AIStyle.dot(dot_color))
 	row.add_child(gutter)
 
 	_content = VBoxContainer.new()
@@ -137,6 +151,53 @@ func _build_assistant_shell() -> void:
 	_content.custom_minimum_size.x = 0
 	_content.mouse_filter = Control.MOUSE_FILTER_PASS
 	row.add_child(_content)
+
+func _build_error_card(info: Dictionary) -> void:
+	var err_color := AIStyle.error_color()
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", AIStyle.rounded(
+		AIStyle.surface().lerp(err_color, 0.08), 10, 12, 10, err_color.darkened(0.15), 1))
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	panel.mouse_filter = Control.MOUSE_FILTER_PASS
+	_content.add_child(panel)
+
+	var col := VBoxContainer.new()
+	col.add_theme_constant_override("separation", 4)
+	col.mouse_filter = Control.MOUSE_FILTER_PASS
+	panel.add_child(col)
+
+	var head := HBoxContainer.new()
+	head.add_theme_constant_override("separation", 6)
+	col.add_child(head)
+	var warn := AIStyle.icon("StatusError")
+	if warn:
+		var tr := TextureRect.new()
+		tr.texture = warn
+		tr.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
+		tr.modulate = err_color
+		head.add_child(tr)
+	var title := Label.new()
+	title.text = info.get("title", "Error")
+	title.add_theme_color_override("font_color", err_color.lightened(0.15) if AIStyle.is_dark() else err_color.darkened(0.2))
+	title.add_theme_font_size_override("font_size", _font_size)
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	head.add_child(title)
+	var copy_btn := AIStyle.icon_button("ActionCopy", "Copy error details", "Copy")
+	copy_btn.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	copy_btn.pressed.connect(_on_copy_message)
+	head.add_child(copy_btn)
+
+	var detail := _make_rich_label()
+	detail.text = _escape_bbcode(info.get("detail", ""))
+	col.add_child(detail)
+
+	var hint: String = info.get("hint", "")
+	if not hint.is_empty():
+		var hint_label := _make_rich_label()
+		hint_label.text = MarkdownParser.to_bbcode(hint).strip_edges()
+		hint_label.add_theme_color_override("default_color", AIStyle.muted())
+		col.add_child(hint_label)
 
 ## Walk the Segment array from MarkdownParser and create a RichTextLabel for
 ## prose segments or a CodeBlock widget for fenced code segments.

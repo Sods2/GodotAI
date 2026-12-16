@@ -11,6 +11,8 @@
   - "Thinking" indicator shows elapsed time; inline `code` is tinted
   - Colors follow the editor theme instead of being hardcoded
 - Bold and italic text in replies now match the chosen font size
+- Errors show as a clean card (title, readable message, what to do, Copy details) instead of a raw JSON dump; the unsent message goes back into the input box
+- Claude Proxy: CLI failures return just the readable message, and an expired `claude` login says to run `claude auth login`
 
 ## [1.1.4] - 2026-10-15
 

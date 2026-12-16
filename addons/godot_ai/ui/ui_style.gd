@@ -126,3 +126,7 @@ static func code_font() -> Font:
 ## Inline `code` spans: a soft tint of the accent that stays readable on the theme.
 static func inline_code_color() -> Color:
 	return ACCENT.lightened(0.3) if is_dark() else ACCENT.darkened(0.3)
+
+## Error accent: the editor's error color, else a soft red.
+static func error_color() -> Color:
+	return _editor_color("error_color", Color(1.0, 0.47, 0.42))
