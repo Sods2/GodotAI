@@ -8,6 +8,7 @@ extends RefCounted
 const SETTINGS_PATH := "user://godot_ai_settings.cfg"
 
 const SECTION_GENERAL := "general"
+const SECTION_CLAUDE_CODE := "claude_code"
 const SECTION_ANTHROPIC := "anthropic"
 const SECTION_OPENAI := "openai"
 const SECTION_OPENROUTER := "openrouter"
@@ -21,13 +22,18 @@ var _config := ConfigFile.new()
 var custom_models: Dictionary = {}
 
 # General
-var active_provider: String = "anthropic"
+var active_provider: String = "claude_code"
 var font_size: int = 18
 
 # Shortcuts
 var shortcut_focus_chat: String = "Ctrl+/"
 var shortcut_send_code: String = "Ctrl+Shift+/"
 var shortcut_send_message: String = "Ctrl+Enter"
+
+# Claude Code (the official `claude` CLI, signed in with a Claude subscription)
+var claude_code_path: String = ""  # empty = find it on PATH / known install folders
+var claude_code_model: String = "default"
+var claude_code_permission_mode: String = "default"  # default | acceptEdits | plan
 
 # Anthropic
 var anthropic_api_key: String = ""
@@ -64,7 +70,7 @@ func load() -> void:
 		return
 
 	var loaded_provider: String = _config.get_value(SECTION_GENERAL, "active_provider", active_provider)
-	active_provider = loaded_provider if loaded_provider in ["anthropic", "openai", "openrouter", "local"] else "anthropic"
+	active_provider = loaded_provider if loaded_provider in ProviderManager.PROVIDER_KEYS else "claude_code"
 	font_size = clampi(int(_config.get_value(SECTION_GENERAL, "font_size", 18)), 10, 48)
 
 	anthropic_api_key = _config.get_value(SECTION_ANTHROPIC, "api_key", "")
@@ -89,12 +95,24 @@ func load() -> void:
 	local_max_tokens = clampi(int(_config.get_value(SECTION_LOCAL, "max_tokens", local_max_tokens)), 1, 65536)
 	local_server_preset = _config.get_value(SECTION_LOCAL, "server_preset", local_server_preset)
 
+	claude_code_path = str(_config.get_value(SECTION_CLAUDE_CODE, "path", ""))
+	claude_code_model = str(_config.get_value(SECTION_CLAUDE_CODE, "model", claude_code_model))
+	var mode := str(_config.get_value(SECTION_CLAUDE_CODE, "permission_mode", claude_code_permission_mode))
+	claude_code_permission_mode = mode if mode in ["default", "acceptEdits", "plan"] else "default"
+
+	# The Python "Claude Proxy" is gone: people who used it move to Claude Code.
+	if local_server_preset == "claude_proxy":
+		local_server_preset = "ollama"
+		local_endpoint_url = "http://127.0.0.1:11434/v1"
+		if active_provider == "local":
+			active_provider = "claude_code"
+
 	shortcut_focus_chat = _config.get_value(SECTION_SHORTCUTS, "focus_chat", "Ctrl+/")
 	shortcut_send_code = _config.get_value(SECTION_SHORTCUTS, "send_code", "Ctrl+Shift+/")
 	shortcut_send_message = _config.get_value(SECTION_SHORTCUTS, "send_message", "Ctrl+Enter")
 
 	custom_models = {}
-	for key in ["anthropic", "openai", "openrouter", "local"]:
+	for key in ProviderManager.PROVIDER_KEYS:
 		var saved = _config.get_value(SECTION_CUSTOM_MODELS, key, [])
 		if saved is Array and not saved.is_empty():
 			custom_models[key] = saved
@@ -104,6 +122,10 @@ func load() -> void:
 func save() -> void:
 	_config.set_value(SECTION_GENERAL, "active_provider", active_provider)
 	_config.set_value(SECTION_GENERAL, "font_size", font_size)
+
+	_config.set_value(SECTION_CLAUDE_CODE, "path", claude_code_path)
+	_config.set_value(SECTION_CLAUDE_CODE, "model", claude_code_model)
+	_config.set_value(SECTION_CLAUDE_CODE, "permission_mode", claude_code_permission_mode)
 
 	_config.set_value(SECTION_ANTHROPIC, "api_key", anthropic_api_key)
 	_config.set_value(SECTION_ANTHROPIC, "model", anthropic_model)
@@ -131,7 +153,7 @@ func save() -> void:
 	_config.set_value(SECTION_SHORTCUTS, "send_code", shortcut_send_code)
 	_config.set_value(SECTION_SHORTCUTS, "send_message", shortcut_send_message)
 
-	for key in ["anthropic", "openai", "openrouter", "local"]:
+	for key in ProviderManager.PROVIDER_KEYS:
 		if custom_models.has(key) and not custom_models[key].is_empty():
 			_config.set_value(SECTION_CUSTOM_MODELS, key, custom_models[key])
 		else:

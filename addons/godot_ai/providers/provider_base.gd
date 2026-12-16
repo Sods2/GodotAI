@@ -16,6 +16,20 @@ signal response_error(error: String)
 signal models_fetched(models: Array[String])
 signal models_fetch_failed(error: String)
 
+# Agent events. Only providers that run tools themselves (Claude Code) emit these.
+## A tool call started. input is the tool's arguments as the model sent them.
+signal tool_started(tool_id: String, tool_name: String, input: Dictionary)
+## A tool call finished. result: {text: String, is_error: bool, data: Variant}
+## where data is the tool's structured output when the provider has it.
+signal tool_finished(tool_id: String, result: Dictionary)
+## The agent asks to run a tool. request: {request_id, tool_name, input,
+## tool_use_id, suggestions, reason, can_remember}. Answer with respond_permission().
+signal permission_requested(request: Dictionary)
+## A permission request was withdrawn (the turn was interrupted, or it timed out).
+signal permission_cancelled(request_id: String)
+## The agent's permission mode changed (for example after "don't ask again").
+signal permission_mode_changed(mode: String)
+
 var api_key: String = ""
 var model: String = ""
 var temperature: float = 0.7
@@ -137,6 +151,25 @@ func get_all_models() -> Array[String]:
 			seen[m] = true
 			result.append(m)
 	return result
+
+# ── Agent features (overridden by agent providers) ───────────────────────────
+
+## True when this provider runs tools itself and emits the agent signals above.
+func supports_agent() -> bool:
+	return false
+
+## Answer a permission_requested signal. decision: "allow", "always" or "deny".
+func respond_permission(_request_id: String, _decision: String) -> void:
+	pass
+
+## Permission mode for agent providers: "default" (ask before edits),
+## "acceptEdits" (edit without asking) or "plan" (read-only planning).
+func set_permission_mode(_mode: String) -> void:
+	pass
+
+## Forget any agent-side conversation so the next message starts fresh.
+func reset_session() -> void:
+	pass
 
 # ── Abstract overrides ───────────────────────────────────────────────────────
 

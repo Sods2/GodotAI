@@ -12,8 +12,14 @@
   - Colors follow the editor theme instead of being hardcoded
 - Bold and italic text in replies now match the chosen font size
 - Errors show as a clean card (title, readable message, what to do, Copy details) instead of a raw JSON dump; the unsent message goes back into the input box
-- Claude Proxy: CLI failures return just the readable message, and an expired `claude` login says to run `claude auth login`
-- Claude Proxy runs Claude as chat only (`--tools ""`), so it answers with code you can insert instead of stalling on a file-write permission it can't ask for
+- New **Claude Code** provider (now the default): runs the official `claude` CLI with your Claude subscription, replacing the Python Claude Proxy. Sign in once with `claude auth login` (Settings → Claude Code → Sign in…). GodotAI never reads the CLI's credentials.
+- Claude works as an agent: it reads and edits project files and runs commands, shown as tool rows ("Read player.gd", "Edit player.gd +4 −1") with fold-out diffs and output, plus a task list
+- Permission prompts come from Claude Code's own permission flow: edits show the diff with Accept / Accept all edits / Reject, commands show Yes / Yes, don't ask again / No
+- Mode chip next to the input: Ask before edits, Edit automatically, or Plan mode
+- Each chat is a Claude Code session that resumes after an editor restart; New chat starts a fresh one
+- Scripts Claude edits reload in the script editor right away
+- Removed `tools/claude_proxy.py` and the Claude Proxy preset; saved settings that used it switch to Claude Code
+- The message list no longer stays too wide after the dock is narrowed
 
 ## [1.1.4] - 2026-10-15
 

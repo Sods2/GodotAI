@@ -11,15 +11,27 @@ signal response_completed(full_text: String)
 signal response_error(error: String)
 signal models_updated(provider_key: String)
 signal models_fetch_failed(provider_key: String, error: String)
+# Agent events from the active provider (see ProviderBase).
+signal tool_started(tool_id: String, tool_name: String, input: Dictionary)
+signal tool_finished(tool_id: String, result: Dictionary)
+signal permission_requested(request: Dictionary)
+signal permission_cancelled(request_id: String)
+signal permission_mode_changed(mode: String)
 
-const PROVIDER_KEYS: Array[String] = ["anthropic", "openai", "openrouter", "local"]
+const PROVIDER_KEYS: Array[String] = ["claude_code", "anthropic", "openai", "openrouter", "local"]
+const _FORWARDED_SIGNALS: Array[String] = [
+	"response_token", "response_completed", "response_error",
+	"tool_started", "tool_finished", "permission_requested",
+	"permission_cancelled", "permission_mode_changed",
+]
 
 var _providers: Dictionary = {}   # String -> ProviderBase
-var _active_provider_name := "anthropic"
+var _active_provider_name := "claude_code"
 var _active_provider: ProviderBase = null
 var _settings: AISettings = null
 
 func _init() -> void:
+	_providers["claude_code"] = ClaudeCodeProvider.new()
 	_providers["anthropic"] = AnthropicProvider.new()
 	_providers["openai"] = OpenAIProvider.new()
 	_providers["openrouter"] = OpenRouterProvider.new()
@@ -53,6 +65,8 @@ func set_active_provider(name: String) -> void:
 	if not _providers.has(name):
 		push_warning("ProviderManager: unknown provider '%s'" % name)
 		return
+	if name == _active_provider_name and _active_provider:
+		return
 	if _active_provider and _active_provider.is_busy():
 		_active_provider.cancel()
 	_disconnect_active_provider()
@@ -81,6 +95,11 @@ func get_all_provider_names() -> Array[String]:
 func apply_settings(settings: AISettings) -> void:
 	_settings = settings
 	set_active_provider(settings.active_provider)
+
+	var claude_code: ClaudeCodeProvider = _providers["claude_code"]
+	claude_code.claude_path_override = settings.claude_code_path
+	claude_code.apply_model(settings.claude_code_model)
+	claude_code.set_permission_mode(settings.claude_code_permission_mode)
 
 	var anthropic: AnthropicProvider = _providers["anthropic"]
 	if settings.anthropic_api_key != anthropic.api_key:
@@ -138,18 +157,16 @@ func is_active_provider_configured() -> bool:
 func _connect_active_provider() -> void:
 	if not _active_provider:
 		return
-	_active_provider.response_token.connect(response_token.emit)
-	_active_provider.response_completed.connect(response_completed.emit)
-	_active_provider.response_error.connect(response_error.emit)
+	for sig in _FORWARDED_SIGNALS:
+		var target := Signal(self, sig)
+		_active_provider.connect(sig, target.emit)
 
 ## Remove signal connections from the outgoing provider before switching,
 ## preventing stale forwarding from a provider that is no longer active.
 func _disconnect_active_provider() -> void:
 	if not _active_provider:
 		return
-	if _active_provider.response_token.is_connected(response_token.emit):
-		_active_provider.response_token.disconnect(response_token.emit)
-	if _active_provider.response_completed.is_connected(response_completed.emit):
-		_active_provider.response_completed.disconnect(response_completed.emit)
-	if _active_provider.response_error.is_connected(response_error.emit):
-		_active_provider.response_error.disconnect(response_error.emit)
+	for sig in _FORWARDED_SIGNALS:
+		var target := Signal(self, sig)
+		if _active_provider.is_connected(sig, target.emit):
+			_active_provider.disconnect(sig, target.emit)

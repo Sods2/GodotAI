@@ -130,3 +130,37 @@ static func inline_code_color() -> Color:
 ## Error accent: the editor's error color, else a soft red.
 static func error_color() -> Color:
 	return _editor_color("error_color", Color(1.0, 0.47, 0.42))
+
+## Finished tool call dot / checkmarks: the editor's success color, else soft green.
+static func success_color() -> Color:
+	return _editor_color("success_color", Color(0.435, 0.749, 0.451))
+
+## Diff row colors (added / removed). Text stays readable on both themes.
+static func diff_add_bg() -> Color:
+	return Color(0.12, 0.21, 0.15) if is_dark() else Color(0.86, 0.96, 0.87)
+
+static func diff_add_fg() -> Color:
+	return Color(0.71, 0.91, 0.74) if is_dark() else Color(0.1, 0.4, 0.15)
+
+static func diff_del_bg() -> Color:
+	return Color(0.23, 0.13, 0.15) if is_dark() else Color(0.98, 0.88, 0.88)
+
+static func diff_del_fg() -> Color:
+	return Color(0.96, 0.71, 0.71) if is_dark() else Color(0.55, 0.12, 0.12)
+
+## Small text size used by tool rows, todo lists and diffs.
+static func small_size(font_size: int) -> int:
+	return maxi(10, font_size - 4)
+
+## A Label with the shared muted/small look.
+static func label(text: String, font_size: int, color: Color = Color(0, 0, 0, 0), mono: bool = false) -> Label:
+	var l := Label.new()
+	l.text = text
+	l.add_theme_font_size_override("font_size", font_size)
+	l.add_theme_color_override("font_color", color if color.a > 0.0 else AIStyle.text())
+	if mono:
+		var f := code_font()
+		if f:
+			l.add_theme_font_override("font", f)
+	l.mouse_filter = Control.MOUSE_FILTER_PASS
+	return l
